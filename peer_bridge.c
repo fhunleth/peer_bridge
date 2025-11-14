@@ -4,7 +4,7 @@
  * Frame format: [2-byte length][1-byte checksum][payload]
  * - Length: Big-endian 16-bit unsigned integer (includes checksum + payload)
  * - Checksum: Simple XOR checksum of the payload
- * - Payload: Up to 65532 bytes of data
+ * - Payload: Up to 1021 bytes of data
  */
 
 #include <stdio.h>
@@ -15,14 +15,22 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <termios.h>
 #include <signal.h>
 #include <stdint.h>
 
-#define MAX_FRAME_SIZE 65535
+#define MAX_FRAME_SIZE 1024
 #define HEADER_SIZE 3  // 2 bytes length + 1 byte checksum
-#define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - 1)  // Max length minus checksum byte
+#define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)  // Max payload size
+
+// Frame buffer for buffering partial frames
+typedef struct {
+    uint8_t buf[MAX_FRAME_SIZE];
+    size_t pos;           // Current position in buffer
+    size_t frame_len;     // Expected frame length (0 if header not read yet)
+    int state;            // 0 = reading header, 1 = reading payload
+} frame_buffer_t;
 
 typedef enum {
     MODE_WRAP_STDIO,    // stdin/stdout use frames, device is raw
@@ -111,49 +119,83 @@ int write_frame(int fd, const uint8_t *data, size_t len) {
     return 0;
 }
 
-// Read a frame: [length][checksum][payload]
-ssize_t read_frame(int fd, uint8_t *buf, size_t buf_size) {
-    uint8_t header[HEADER_SIZE];
-    
-    // Read length
-    if (read_all(fd, header, 2) != 2) {
-        return -1;  // EOF or error
+// Initialize frame buffer
+void init_frame_buffer(frame_buffer_t *fb) {
+    fb->pos = 0;
+    fb->frame_len = 0;
+    fb->state = 0;
+}
+
+// Try to read and parse a frame from the buffer
+// Returns:
+//   > 0: Complete frame read, returns payload length
+//   0: Need more data
+//   -1: Error or EOF
+ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_size) {
+    // Try to read more data into buffer
+    ssize_t n = read(fd, fb->buf + fb->pos, MAX_FRAME_SIZE - fb->pos);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;  // No data available
+        }
+        return -1;  // Error
+    }
+    if (n == 0) {
+        return -1;  // EOF
     }
     
-    uint16_t frame_len = ((uint16_t)header[0] << 8) | header[1];
+    fb->pos += n;
     
-    if (frame_len == 0) {
-        fprintf(stderr, "Error: Invalid frame length: 0\n");
-        return -1;
+    // Try to parse header if we haven't yet
+    if (fb->state == 0 && fb->pos >= HEADER_SIZE) {
+        uint16_t frame_len = ((uint16_t)fb->buf[0] << 8) | fb->buf[1];
+        
+        if (frame_len == 0 || frame_len > MAX_FRAME_SIZE - 2) {
+            fprintf(stderr, "Error: Invalid frame length: %u\n", frame_len);
+            return -1;
+        }
+        
+        fb->frame_len = frame_len;
+        fb->state = 1;  // Now reading payload
     }
     
-    // Read checksum
-    if (read_all(fd, &header[2], 1) != 1) {
-        return -1;
+    // Check if we have complete frame
+    if (fb->state == 1 && fb->pos >= HEADER_SIZE + fb->frame_len - 1) {
+        uint8_t expected_checksum = fb->buf[2];
+        size_t payload_len = fb->frame_len - 1;  // frame_len includes checksum
+        
+        if (payload_len > out_size) {
+            fprintf(stderr, "Error: Frame payload too large for buffer\n");
+            return -1;
+        }
+        
+        // Copy payload
+        memcpy(out_buf, fb->buf + HEADER_SIZE, payload_len);
+        
+        // Verify checksum
+        uint8_t actual_checksum = calculate_checksum(out_buf, payload_len);
+        if (actual_checksum != expected_checksum) {
+            fprintf(stderr, "Error: Checksum mismatch (expected 0x%02x, got 0x%02x)\n",
+                    expected_checksum, actual_checksum);
+            return -1;
+        }
+        
+        // Frame complete - reset buffer for next frame
+        size_t frame_total_size = HEADER_SIZE + payload_len;
+        if (fb->pos > frame_total_size) {
+            // Have leftover data, move it to beginning
+            memmove(fb->buf, fb->buf + frame_total_size, fb->pos - frame_total_size);
+            fb->pos -= frame_total_size;
+        } else {
+            fb->pos = 0;
+        }
+        fb->frame_len = 0;
+        fb->state = 0;
+        
+        return payload_len;
     }
     
-    uint8_t expected_checksum = header[2];
-    size_t payload_len = frame_len - 1;  // frame_len includes checksum
-    
-    if (payload_len > buf_size) {
-        fprintf(stderr, "Error: Frame payload too large for buffer\n");
-        return -1;
-    }
-    
-    // Read payload
-    if (read_all(fd, buf, payload_len) != (ssize_t)payload_len) {
-        return -1;
-    }
-    
-    // Verify checksum
-    uint8_t actual_checksum = calculate_checksum(buf, payload_len);
-    if (actual_checksum != expected_checksum) {
-        fprintf(stderr, "Error: Checksum mismatch (expected 0x%02x, got 0x%02x)\n",
-                expected_checksum, actual_checksum);
-        return -1;
-    }
-    
-    return payload_len;
+    return 0;  // Need more data
 }
 
 // Open and configure a TTY device
@@ -249,40 +291,43 @@ int run_bridge(bridge_config_t *config) {
         return -1;
     }
     
-    // Set up signal handlers
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
-    signal(SIGPIPE, SIG_IGN);
+    // Set file descriptors to non-blocking mode
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
     
-    // Keep file descriptors in blocking mode for proper frame reading
-    // select() will handle the multiplexing
+    flags = fcntl(device_read_fd, F_GETFL, 0);
+    fcntl(device_read_fd, F_SETFL, flags | O_NONBLOCK);
+    
+    // Initialize frame buffers
+    frame_buffer_t stdin_fb, device_fb;
+    init_frame_buffer(&stdin_fb);
+    init_frame_buffer(&device_fb);
     
     uint8_t buf[MAX_PAYLOAD_SIZE];
     
+    // Setup poll structures
+    struct pollfd fds[2];
+    fds[0].fd = STDIN_FILENO;
+    fds[0].events = POLLIN;
+    fds[1].fd = device_read_fd;
+    fds[1].events = POLLIN;
+    
     while (running) {
-        fd_set read_fds;
-        FD_ZERO(&read_fds);
-        FD_SET(STDIN_FILENO, &read_fds);
-        FD_SET(device_read_fd, &read_fds);
-        
-        int max_fd = (device_read_fd > STDIN_FILENO) ? device_read_fd : STDIN_FILENO;
-        
-        struct timeval timeout = {1, 0};  // 1 second timeout
-        int ret = select(max_fd + 1, &read_fds, NULL, NULL, &timeout);
+        int ret = poll(fds, 2, 1000);  // 1 second timeout
         
         if (ret < 0) {
             if (errno == EINTR) continue;
-            perror("select");
+            perror("poll");
             break;
         }
         
         if (ret == 0) continue;  // Timeout
         
         // Handle stdin -> device
-        if (FD_ISSET(STDIN_FILENO, &read_fds)) {
+        if (fds[0].revents & POLLIN) {
             if (config->mode == MODE_WRAP_STDIO) {
                 // Read frame from stdin, write raw to device
-                ssize_t n = read_frame(STDIN_FILENO, buf, sizeof(buf));
+                ssize_t n = try_read_frame(STDIN_FILENO, &stdin_fb, buf, sizeof(buf));
                 if (n < 0) {
                     break;  // Error or EOF
                 } else if (n > 0) {
@@ -295,8 +340,10 @@ int run_bridge(bridge_config_t *config) {
                 // Read raw from stdin, write frame to device
                 ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
                 if (n < 0) {
-                    perror("read stdin");
-                    break;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        perror("read stdin");
+                        break;
+                    }
                 } else if (n == 0) {
                     // EOF on stdin
                     break;
@@ -310,13 +357,15 @@ int run_bridge(bridge_config_t *config) {
         }
         
         // Handle device -> stdout
-        if (FD_ISSET(device_read_fd, &read_fds)) {
+        if (fds[1].revents & POLLIN) {
             if (config->mode == MODE_WRAP_STDIO) {
                 // Read raw from device, write frame to stdout
                 ssize_t n = read(device_read_fd, buf, sizeof(buf));
                 if (n < 0) {
-                    perror("read device");
-                    break;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        perror("read device");
+                        break;
+                    }
                 } else if (n == 0) {
                     // EOF on device
                     break;
@@ -328,7 +377,7 @@ int run_bridge(bridge_config_t *config) {
                 }
             } else {
                 // Read frame from device, write raw to stdout  
-                ssize_t n = read_frame(device_read_fd, buf, sizeof(buf));
+                ssize_t n = try_read_frame(device_read_fd, &device_fb, buf, sizeof(buf));
                 if (n < 0) {
                     break;  // Error or EOF
                 } else if (n > 0) {
@@ -338,6 +387,14 @@ int run_bridge(bridge_config_t *config) {
                     }
                 }
             }
+        }
+        
+        // Check for errors
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            break;
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            break;
         }
     }
     
@@ -426,6 +483,9 @@ int main(int argc, char *argv[]) {
     // Set up signal handlers
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
+    // Ignore SIGPIPE to prevent the program from terminating when writing to a
+    // closed pipe. Instead, write() will return -1 with errno set to EPIPE,
+    // allowing us to handle the error gracefully.
     signal(SIGPIPE, SIG_IGN);
     
     int result = run_bridge(&config);
