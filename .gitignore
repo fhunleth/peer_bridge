@@ -1,0 +1,13 @@
+# Build artifacts
+*.o
+peer_bridge
+*.dSYM/
+
+# Editor files
+*.swp
+*~
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
