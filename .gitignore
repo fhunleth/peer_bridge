@@ -11,3 +11,6 @@ peer_bridge
 
 # OS files
 .DS_Store
+
+# CodeQL
+_codeql_detected_source_root
