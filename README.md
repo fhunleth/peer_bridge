@@ -8,7 +8,8 @@ A command-line utility that wraps or unwraps stdin/stdout in data frames and pas
 - **Frame format**: `[2-byte length][1-byte checksum][payload]`
   - Length: Big-endian 16-bit integer (includes checksum + payload bytes)
   - Checksum: XOR of all payload bytes
-  - Payload: Up to 65534 bytes
+  - Payload: Up to 1021 bytes
+  - Maximum frame size: 1024 bytes
 
 ## Building
 
