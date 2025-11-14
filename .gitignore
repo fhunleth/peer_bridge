@@ -1,6 +1,7 @@
 # Build artifacts
 *.o
 peer_bridge
+test_peer_bridge
 *.dSYM/
 
 # Editor files
