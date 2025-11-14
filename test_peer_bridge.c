@@ -1,6 +1,23 @@
 /*
  * test_peer_bridge - Test program for peer_bridge
  * 
+ * This program exercises the peer_bridge subprocess feature by creating
+ * a chain of processes that send data through the framing protocol and
+ * verify that data comes back intact.
+ * 
+ * Architecture:
+ *   Driver -> peer_bridge (wrap) -> error-injector -> peer_bridge (unwrap) -> loopback
+ *          <- peer_bridge (wrap) <- error-injector <- peer_bridge (unwrap) <- loopback
+ * 
+ * Data flow:
+ *   1. Driver writes raw test data
+ *   2. First peer_bridge wraps it in frames (wrap-device mode)
+ *   3. Error injector passes frames through unchanged (no error injection yet)
+ *   4. Second peer_bridge unwraps frames to raw data (wrap-stdio mode)
+ *   5. Loopback echoes raw data back
+ *   6. Data flows back through the chain in reverse
+ *   7. Driver verifies received data matches sent data (with 100ms timeout)
+ * 
  * Modes:
  *   driver (default)   - Run the full test by spawning the bridge chain
  *   error-injector     - Pass through framed data (no error injection yet)
