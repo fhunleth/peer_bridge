@@ -1,18 +1,21 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
-TARGET = peer_bridge
-SOURCES = peer_bridge.c
+TARGETS = peer_bridge test_peer_bridge
+SOURCES = peer_bridge.c test_peer_bridge.c
 OBJECTS = $(SOURCES:.c=.o)
 
 .PHONY: all clean
 
-all: $(TARGET)
+all: $(TARGETS)
 
-$(TARGET): $(OBJECTS)
-	$(CC) $(CFLAGS) -o $(TARGET) $(OBJECTS)
+peer_bridge: peer_bridge.o
+	$(CC) $(CFLAGS) -o $@ $<
+
+test_peer_bridge: test_peer_bridge.o
+	$(CC) $(CFLAGS) -o $@ $<
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJECTS) $(TARGET)
+	rm -f $(OBJECTS) $(TARGETS)

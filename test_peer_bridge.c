@@ -1,0 +1,453 @@
+/*
+ * test_peer_bridge - Test program for peer_bridge
+ * 
+ * Modes:
+ *   driver (default)   - Run the full test by spawning the bridge chain
+ *   error-injector     - Pass through framed data (no error injection yet)
+ *   loopback           - Echo raw data back
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <time.h>
+
+#define MAX_FRAME_SIZE 1024
+#define HEADER_SIZE 3
+#define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)
+#define TEST_TIMEOUT_MS 100
+#define MAX_TEST_DATA_SIZE 256
+
+// Mode enumeration
+typedef enum {
+    MODE_DRIVER,
+    MODE_ERROR_INJECTOR,
+    MODE_LOOPBACK
+} test_mode_t;
+
+// Global flag for signal handling
+volatile sig_atomic_t running = 1;
+
+void signal_handler(int signo) {
+    (void)signo;
+    running = 0;
+}
+
+// Write all data to fd, handling partial writes
+ssize_t write_all(int fd, const uint8_t *buf, size_t count) {
+    size_t written = 0;
+    while (written < count) {
+        ssize_t n = write(fd, buf + written, count - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return written;
+        written += n;
+    }
+    return written;
+}
+
+// Read with timeout (in milliseconds)
+ssize_t read_with_timeout(int fd, uint8_t *buf, size_t count, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    
+    int ret = poll(&pfd, 1, timeout_ms);
+    if (ret < 0) {
+        if (errno == EINTR) return 0;
+        return -1;
+    }
+    if (ret == 0) {
+        // Timeout
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    
+    return read(fd, buf, count);
+}
+
+// ============================================================================
+// LOOPBACK MODE
+// ============================================================================
+
+int run_loopback(void) {
+    uint8_t buf[MAX_PAYLOAD_SIZE];
+    
+    // Set stdin to non-blocking
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+    
+    struct pollfd fds[1];
+    fds[0].fd = STDIN_FILENO;
+    fds[0].events = POLLIN;
+    
+    while (running) {
+        int ret = poll(fds, 1, 1000);
+        
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            return -1;
+        }
+        
+        if (ret == 0) continue;  // Timeout
+        
+        if (fds[0].revents & POLLIN) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("read");
+                    return -1;
+                }
+            } else if (n == 0) {
+                // EOF
+                break;
+            } else {
+                // Echo back
+                if (write_all(STDOUT_FILENO, buf, n) < 0) {
+                    perror("write");
+                    return -1;
+                }
+            }
+        }
+        
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            break;
+        }
+    }
+    
+    return 0;
+}
+
+// ============================================================================
+// ERROR INJECTOR MODE
+// ============================================================================
+
+int run_error_injector(void) {
+    uint8_t buf[MAX_FRAME_SIZE];
+    
+    // Set stdin to non-blocking
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+    
+    struct pollfd fds[1];
+    fds[0].fd = STDIN_FILENO;
+    fds[0].events = POLLIN;
+    
+    while (running) {
+        int ret = poll(fds, 1, 1000);
+        
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            return -1;
+        }
+        
+        if (ret == 0) continue;  // Timeout
+        
+        if (fds[0].revents & POLLIN) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("read");
+                    return -1;
+                }
+            } else if (n == 0) {
+                // EOF
+                break;
+            } else {
+                // Pass through without modification (no error injection yet)
+                if (write_all(STDOUT_FILENO, buf, n) < 0) {
+                    perror("write");
+                    return -1;
+                }
+            }
+        }
+        
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            break;
+        }
+    }
+    
+    return 0;
+}
+
+// ============================================================================
+// DRIVER MODE
+// ============================================================================
+
+// Spawn a subprocess and return stdin/stdout fds
+pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd) {
+    int stdin_pipe[2], stdout_pipe[2];
+    
+    if (pipe(stdin_pipe) < 0 || pipe(stdout_pipe) < 0) {
+        perror("pipe");
+        return -1;
+    }
+    
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        close(stdin_pipe[0]);
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        return -1;
+    }
+    
+    if (pid == 0) {
+        // Child process
+        close(stdin_pipe[1]);
+        close(stdout_pipe[0]);
+        
+        dup2(stdin_pipe[0], STDIN_FILENO);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        
+        close(stdin_pipe[0]);
+        close(stdout_pipe[1]);
+        
+        execvp(args[0], args);
+        perror("execvp");
+        exit(1);
+    }
+    
+    // Parent process
+    close(stdin_pipe[0]);
+    close(stdout_pipe[1]);
+    
+    *stdin_fd = stdin_pipe[1];
+    *stdout_fd = stdout_pipe[0];
+    
+    return pid;
+}
+
+// Get current time in milliseconds
+uint64_t get_time_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int run_driver_test(void) {
+    int ret = 0;
+    pid_t bridge_pid = -1;
+    int bridge_stdin_fd = -1;
+    int bridge_stdout_fd = -1;
+    
+    fprintf(stderr, "Setting up test chain...\n");
+    
+    // Build the chain using peer_bridge subprocess feature:
+    // driver <-> peer_bridge -m wrap-device [./test_peer_bridge --mode error-injector | ./peer_bridge -m wrap-stdio ./test_peer_bridge --mode loopback]
+    //
+    // The chain works as follows:
+    // 1. Driver writes raw data to peer_bridge
+    // 2. peer_bridge wraps it in frames and sends to error_injector subprocess
+    // 3. error_injector passes frames through to its stdout
+    // 4. Another peer_bridge (spawned by shell pipe) unwraps frames and sends raw to loopback
+    // 5. loopback echoes raw data back
+    // 6. Data flows back through the chain to driver
+    
+    // Spawn peer_bridge with the entire chain as its subprocess
+    // We'll use sh to set up the pipeline
+    char *bridge_args[] = {
+        "./peer_bridge", "-m", "wrap-device",
+        "sh", "-c",
+        "./test_peer_bridge --mode error-injector | ./peer_bridge -m wrap-stdio ./test_peer_bridge --mode loopback",
+        NULL
+    };
+    
+    bridge_pid = spawn_process(bridge_args, &bridge_stdin_fd, &bridge_stdout_fd);
+    if (bridge_pid < 0) {
+        fprintf(stderr, "Failed to spawn peer_bridge chain\n");
+        return -1;
+    }
+    fprintf(stderr, "Spawned peer_bridge chain (pid %d)\n", bridge_pid);
+    
+    // Give the chain a moment to fully initialize
+    usleep(50000);  // 50ms
+    
+    // Test with multiple data sizes
+    size_t test_sizes[] = {1, 16, 64, 256, 1020};
+    int num_tests = sizeof(test_sizes) / sizeof(test_sizes[0]);
+    
+    for (int test_num = 0; test_num < num_tests; test_num++) {
+        size_t test_len = test_sizes[test_num];
+        uint8_t test_data[MAX_PAYLOAD_SIZE];
+        uint8_t recv_data[MAX_PAYLOAD_SIZE];
+        
+        // Generate test pattern
+        for (size_t i = 0; i < test_len; i++) {
+            test_data[i] = (uint8_t)(i & 0xFF);
+        }
+        
+        fprintf(stderr, "Test %d/%d: Sending %zu bytes of test data...\n", 
+                test_num + 1, num_tests, test_len);
+        if (write_all(bridge_stdin_fd, test_data, test_len) < 0) {
+            perror("write test data");
+            ret = -1;
+            goto cleanup;
+        }
+        
+        // Read back the data with timeout
+        size_t recv_len = 0;
+        uint64_t start_time = get_time_ms();
+        
+        while (recv_len < test_len && running) {
+            uint64_t elapsed = get_time_ms() - start_time;
+            if (elapsed > TEST_TIMEOUT_MS) {
+                fprintf(stderr, "ERROR: Timeout waiting for data (received %zu/%zu bytes)\n",
+                        recv_len, test_len);
+                ret = -1;
+                goto cleanup;
+            }
+            
+            int remaining_timeout = TEST_TIMEOUT_MS - (int)elapsed;
+            if (remaining_timeout < 0) remaining_timeout = 0;
+            
+            ssize_t n = read_with_timeout(bridge_stdout_fd, recv_data + recv_len, 
+                                           test_len - recv_len, remaining_timeout);
+            if (n < 0) {
+                if (errno == ETIMEDOUT) {
+                    fprintf(stderr, "ERROR: Timeout waiting for data (received %zu/%zu bytes)\n",
+                            recv_len, test_len);
+                    ret = -1;
+                    goto cleanup;
+                }
+                perror("read response");
+                ret = -1;
+                goto cleanup;
+            }
+            if (n == 0) {
+                fprintf(stderr, "ERROR: Unexpected EOF (received %zu/%zu bytes)\n",
+                        recv_len, test_len);
+                ret = -1;
+                goto cleanup;
+            }
+            recv_len += n;
+        }
+        
+        // Verify data
+        if (recv_len != test_len) {
+            fprintf(stderr, "ERROR: Length mismatch (sent %zu, received %zu)\n",
+                    test_len, recv_len);
+            ret = -1;
+            goto cleanup;
+        }
+        
+        if (memcmp(test_data, recv_data, test_len) != 0) {
+            fprintf(stderr, "ERROR: Data mismatch!\n");
+            fprintf(stderr, "Sent:     ");
+            for (size_t i = 0; i < test_len && i < 16; i++) {
+                fprintf(stderr, "%02x ", test_data[i]);
+            }
+            fprintf(stderr, "\nReceived: ");
+            for (size_t i = 0; i < recv_len && i < 16; i++) {
+                fprintf(stderr, "%02x ", recv_data[i]);
+            }
+            fprintf(stderr, "\n");
+            ret = -1;
+            goto cleanup;
+        }
+        
+        fprintf(stderr, "Test %d/%d: SUCCESS - %zu bytes looped back correctly\n", 
+                test_num + 1, num_tests, test_len);
+    }
+    
+    fprintf(stderr, "\n=== ALL TESTS PASSED ===\n");
+    ret = 0;
+    
+cleanup:
+    // Close file descriptors
+    if (bridge_stdin_fd >= 0) close(bridge_stdin_fd);
+    if (bridge_stdout_fd >= 0) close(bridge_stdout_fd);
+    
+    // Terminate child process
+    if (bridge_pid > 0) {
+        kill(bridge_pid, SIGTERM);
+        waitpid(bridge_pid, NULL, 0);
+    }
+    
+    return ret;
+}
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+void print_usage(const char *progname) {
+    fprintf(stderr, "Usage: %s [--mode MODE]\n\n", progname);
+    fprintf(stderr, "Modes:\n");
+    fprintf(stderr, "  driver          - Run full test (default)\n");
+    fprintf(stderr, "  error-injector  - Pass through framed data\n");
+    fprintf(stderr, "  loopback        - Echo raw data back\n");
+}
+
+int main(int argc, char *argv[]) {
+    test_mode_t mode = MODE_DRIVER;
+    
+    // Parse arguments
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --mode requires an argument\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            i++;
+            if (strcmp(argv[i], "driver") == 0) {
+                mode = MODE_DRIVER;
+            } else if (strcmp(argv[i], "error-injector") == 0) {
+                mode = MODE_ERROR_INJECTOR;
+            } else if (strcmp(argv[i], "loopback") == 0) {
+                mode = MODE_LOOPBACK;
+            } else {
+                fprintf(stderr, "Error: Unknown mode '%s'\n", argv[i]);
+                print_usage(argv[0]);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Error: Unknown option '%s'\n", argv[i]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+    
+    // Set up signal handlers
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    signal(SIGPIPE, SIG_IGN);
+    
+    int result;
+    switch (mode) {
+        case MODE_DRIVER:
+            fprintf(stderr, "Running in DRIVER mode\n");
+            result = run_driver_test();
+            break;
+        case MODE_ERROR_INJECTOR:
+            fprintf(stderr, "Running in ERROR-INJECTOR mode\n");
+            result = run_error_injector();
+            break;
+        case MODE_LOOPBACK:
+            fprintf(stderr, "Running in LOOPBACK mode\n");
+            result = run_loopback();
+            break;
+        default:
+            fprintf(stderr, "Error: Invalid mode\n");
+            return 1;
+    }
+    
+    return result == 0 ? 0 : 1;
+}
