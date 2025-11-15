@@ -6,21 +6,20 @@
  * verify that data comes back intact.
  *
  * Architecture:
- *   Driver -> peer_bridge (wrap) -> error-injector -> peer_bridge (unwrap) -> loopback
- *          <- peer_bridge (wrap) <- error-injector <- peer_bridge (unwrap) <- loopback
+ *   Driver <-> peer_bridge (wrap) <-> error-injector <-> peer_bridge (unwrap) <-> loopback
  *
  * Data flow:
  *   1. Driver writes raw test data
  *   2. First peer_bridge wraps it in frames (wrap-device mode)
- *   3. Error injector passes frames through unchanged (no error injection yet)
- *   4. Second peer_bridge unwraps frames to raw data (wrap-stdio mode)
+ *   3. Error injector forwards frames bidirectionally (can inject errors both ways)
+ *   4. Error injector spawns second peer_bridge which unwraps frames to raw data (wrap-stdio mode)
  *   5. Loopback echoes raw data back
- *   6. Data flows back through the chain in reverse
+ *   6. Data flows back through the chain bidirectionally
  *   7. Driver verifies received data matches sent data (with 100ms timeout)
  *
  * Modes:
  *   driver (default)   - Run the full test by spawning the bridge chain
- *   error-injector     - Pass through framed data (no error injection yet)
+ *   error-injector     - Bidirectional passthrough for framed data (no error injection yet)
  *   loopback           - Echo raw data back
  */
 
@@ -72,6 +71,9 @@ ssize_t write_all(int fd, const uint8_t *buf, size_t count) {
     }
     return written;
 }
+
+// Forward declaration
+pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd);
 
 // Read with timeout (in milliseconds)
 ssize_t read_with_timeout(int fd, uint8_t *buf, size_t count, int timeout_ms) {
@@ -151,51 +153,107 @@ int run_loopback(void) {
 // ============================================================================
 
 int run_error_injector(void) {
-    uint8_t buf[MAX_FRAME_SIZE];
-
-    // Set stdin to non-blocking
+    // The error injector needs to be bidirectional, so it spawns the next
+    // stage in the chain and forwards data both ways
+    
+    // Spawn the next stage: peer_bridge -m wrap-stdio loopback
+    char *next_args[] = {
+        "./peer_bridge", "-m", "wrap-stdio",
+        "./test_peer_bridge", "--mode", "loopback",
+        NULL
+    };
+    
+    int next_stdin_fd, next_stdout_fd;
+    pid_t next_pid = spawn_process(next_args, &next_stdin_fd, &next_stdout_fd);
+    if (next_pid < 0) {
+        fprintf(stderr, "Error injector: Failed to spawn next stage\n");
+        return -1;
+    }
+    
+    // Set all file descriptors to non-blocking
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-
-    struct pollfd fds[1];
+    
+    flags = fcntl(next_stdout_fd, F_GETFL, 0);
+    fcntl(next_stdout_fd, F_SETFL, flags | O_NONBLOCK);
+    
+    // Buffers for bidirectional forwarding
+    uint8_t buf_forward[MAX_FRAME_SIZE];   // stdin -> next process
+    uint8_t buf_backward[MAX_FRAME_SIZE];  // next process -> stdout
+    
+    // Setup poll for bidirectional communication
+    struct pollfd fds[2];
     fds[0].fd = STDIN_FILENO;
     fds[0].events = POLLIN;
-
+    fds[1].fd = next_stdout_fd;
+    fds[1].events = POLLIN;
+    
     while (running) {
-        int ret = poll(fds, 1, 1000);
-
+        int ret = poll(fds, 2, 1000);
+        
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
-            return -1;
+            break;
         }
-
+        
         if (ret == 0) continue;  // Timeout
-
+        
+        // Forward direction: stdin -> next process stdin
         if (fds[0].revents & POLLIN) {
-            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            ssize_t n = read(STDIN_FILENO, buf_forward, sizeof(buf_forward));
             if (n < 0) {
                 if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                    perror("read");
-                    return -1;
+                    perror("read stdin");
+                    break;
                 }
             } else if (n == 0) {
-                // EOF
+                // EOF on stdin
                 break;
             } else {
                 // Pass through without modification (no error injection yet)
-                if (write_all(STDOUT_FILENO, buf, n) < 0) {
-                    perror("write");
-                    return -1;
+                if (write_all(next_stdin_fd, buf_forward, n) < 0) {
+                    perror("write to next stage");
+                    break;
                 }
             }
         }
-
+        
+        // Backward direction: next process stdout -> stdout
+        if (fds[1].revents & POLLIN) {
+            ssize_t n = read(next_stdout_fd, buf_backward, sizeof(buf_backward));
+            if (n < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("read from next stage");
+                    break;
+                }
+            } else if (n == 0) {
+                // EOF from next stage
+                break;
+            } else {
+                // Pass through without modification (no error injection yet)
+                if (write_all(STDOUT_FILENO, buf_backward, n) < 0) {
+                    perror("write stdout");
+                    break;
+                }
+            }
+        }
+        
+        // Check for errors
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
         }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            break;
+        }
     }
-
+    
+    // Cleanup
+    close(next_stdin_fd);
+    close(next_stdout_fd);
+    kill(next_pid, SIGTERM);
+    waitpid(next_pid, NULL, 0);
+    
     return 0;
 }
 
@@ -264,22 +322,21 @@ int run_driver_test(void) {
     fprintf(stderr, "Setting up test chain...\n");
 
     // Build the chain using peer_bridge subprocess feature:
-    // driver <-> peer_bridge -m wrap-device [./test_peer_bridge --mode error-injector | ./peer_bridge -m wrap-stdio ./test_peer_bridge --mode loopback]
+    // driver <-> peer_bridge -m wrap-device [error-injector [peer_bridge -m wrap-stdio loopback]]
     //
     // The chain works as follows:
     // 1. Driver writes raw data to peer_bridge
     // 2. peer_bridge wraps it in frames and sends to error_injector subprocess
-    // 3. error_injector passes frames through to its stdout
-    // 4. Another peer_bridge (spawned by shell pipe) unwraps frames and sends raw to loopback
+    // 3. error_injector forwards frames bidirectionally (can inject errors in both directions)
+    // 4. error_injector spawns peer_bridge which unwraps frames and sends raw to loopback
     // 5. loopback echoes raw data back
-    // 6. Data flows back through the chain to driver
+    // 6. Data flows back through the chain bidirectionally to driver
 
-    // Spawn peer_bridge with the entire chain as its subprocess
-    // We'll use sh to set up the pipeline
+    // Spawn peer_bridge with error-injector as its subprocess
+    // The error injector will spawn the rest of the chain itself
     char *bridge_args[] = {
         "./peer_bridge", "-m", "wrap-device",
-        "sh", "-c",
-        "./test_peer_bridge --mode error-injector | ./peer_bridge -m wrap-stdio ./test_peer_bridge --mode loopback",
+        "./test_peer_bridge", "--mode", "error-injector",
         NULL
     };
 
