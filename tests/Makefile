@@ -16,7 +16,7 @@ test_peer_bridge: test_peer_bridge.o
 	$(CC) $(CFLAGS) -c $< -o $@
 
 check: test_peer_bridge
-	./test_peer_bridge
+	./run_tests.sh
 
 clean:
 	rm -f $(OBJECTS) $(TARGETS)
