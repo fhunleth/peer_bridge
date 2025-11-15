@@ -41,6 +41,8 @@
 #define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)
 #define TEST_TIMEOUT_MS 100
 #define MAX_TEST_DATA_SIZE 256
+#define DEFAULT_TOTAL_SIZE 1024
+#define DEFAULT_CHUNK_SIZE 64
 
 // Mode enumeration
 typedef enum {
@@ -313,7 +315,7 @@ uint64_t get_time_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int run_driver_test(void) {
+int run_driver_test(size_t total_size, size_t chunk_size) {
     int ret = 0;
     pid_t bridge_pid = -1;
     int bridge_stdin_fd = -1;
@@ -350,94 +352,108 @@ int run_driver_test(void) {
     // Give the chain a moment to fully initialize
     usleep(50000);  // 50ms
 
-    // Test with multiple data sizes
-    size_t test_sizes[] = {1, 16, 64, 256, 1020};
-    int num_tests = sizeof(test_sizes) / sizeof(test_sizes[0]);
-
-    for (int test_num = 0; test_num < num_tests; test_num++) {
-        size_t test_len = test_sizes[test_num];
-        uint8_t test_data[MAX_PAYLOAD_SIZE];
-        uint8_t recv_data[MAX_PAYLOAD_SIZE];
-
-        // Generate test pattern
-        for (size_t i = 0; i < test_len; i++) {
-            test_data[i] = (uint8_t)(i & 0xFF);
-        }
-
-        fprintf(stderr, "Test %d/%d: Sending %zu bytes of test data...\n",
-                test_num + 1, num_tests, test_len);
-        if (write_all(bridge_stdin_fd, test_data, test_len) < 0) {
-            perror("write test data");
-            ret = -1;
-            goto cleanup;
-        }
-
-        // Read back the data with timeout
-        size_t recv_len = 0;
-        uint64_t start_time = get_time_ms();
-
-        while (recv_len < test_len && running) {
-            uint64_t elapsed = get_time_ms() - start_time;
-            if (elapsed > TEST_TIMEOUT_MS) {
-                fprintf(stderr, "ERROR: Timeout waiting for data (received %zu/%zu bytes)\n",
-                        recv_len, test_len);
-                ret = -1;
-                goto cleanup;
-            }
-
-            int remaining_timeout = TEST_TIMEOUT_MS - (int)elapsed;
-            if (remaining_timeout < 0) remaining_timeout = 0;
-
-            ssize_t n = read_with_timeout(bridge_stdout_fd, recv_data + recv_len,
-                                           test_len - recv_len, remaining_timeout);
-            if (n < 0) {
-                if (errno == ETIMEDOUT) {
-                    fprintf(stderr, "ERROR: Timeout waiting for data (received %zu/%zu bytes)\n",
-                            recv_len, test_len);
-                    ret = -1;
-                    goto cleanup;
-                }
-                perror("read response");
-                ret = -1;
-                goto cleanup;
-            }
-            if (n == 0) {
-                fprintf(stderr, "ERROR: Unexpected EOF (received %zu/%zu bytes)\n",
-                        recv_len, test_len);
-                ret = -1;
-                goto cleanup;
-            }
-            recv_len += n;
-        }
-
-        // Verify data
-        if (recv_len != test_len) {
-            fprintf(stderr, "ERROR: Length mismatch (sent %zu, received %zu)\n",
-                    test_len, recv_len);
-            ret = -1;
-            goto cleanup;
-        }
-
-        if (memcmp(test_data, recv_data, test_len) != 0) {
-            fprintf(stderr, "ERROR: Data mismatch!\n");
-            fprintf(stderr, "Sent:     ");
-            for (size_t i = 0; i < test_len && i < 16; i++) {
-                fprintf(stderr, "%02x ", test_data[i]);
-            }
-            fprintf(stderr, "\nReceived: ");
-            for (size_t i = 0; i < recv_len && i < 16; i++) {
-                fprintf(stderr, "%02x ", recv_data[i]);
-            }
-            fprintf(stderr, "\n");
-            ret = -1;
-            goto cleanup;
-        }
-
-        fprintf(stderr, "Test %d/%d: SUCCESS - %zu bytes looped back correctly\n",
-                test_num + 1, num_tests, test_len);
+    // Allocate buffers for test
+    uint8_t *test_data = malloc(total_size);
+    uint8_t *recv_data = malloc(total_size);
+    if (!test_data || !recv_data) {
+        fprintf(stderr, "Failed to allocate test buffers\n");
+        ret = -1;
+        goto cleanup;
     }
 
-    fprintf(stderr, "\n=== ALL TESTS PASSED ===\n");
+    // Generate test pattern
+    for (size_t i = 0; i < total_size; i++) {
+        test_data[i] = (uint8_t)(i & 0xFF);
+    }
+
+    fprintf(stderr, "Sending %zu bytes in chunks of %zu bytes...\n",
+            total_size, chunk_size);
+
+    // Send data in chunks
+    size_t sent = 0;
+    while (sent < total_size) {
+        size_t to_send = chunk_size;
+        if (sent + to_send > total_size) {
+            to_send = total_size - sent;
+        }
+
+        if (write_all(bridge_stdin_fd, test_data + sent, to_send) < 0) {
+            perror("write test data");
+            free(test_data);
+            free(recv_data);
+            ret = -1;
+            goto cleanup;
+        }
+        sent += to_send;
+    }
+    fprintf(stderr, "Sent %zu bytes total\n", sent);
+
+    // Read back the data with timeout
+    size_t recv_len = 0;
+    int timeout_per_read = TEST_TIMEOUT_MS;
+
+    fprintf(stderr, "Reading response...\n");
+    while (recv_len < total_size && running) {
+        ssize_t n = read_with_timeout(bridge_stdout_fd, recv_data + recv_len,
+                                       total_size - recv_len, timeout_per_read);
+        if (n < 0) {
+            if (errno == ETIMEDOUT) {
+                fprintf(stderr, "ERROR: Timeout waiting for data (received %zu/%zu bytes)\n",
+                        recv_len, total_size);
+                free(test_data);
+                free(recv_data);
+                ret = -1;
+                goto cleanup;
+            }
+            perror("read response");
+            free(test_data);
+            free(recv_data);
+            ret = -1;
+            goto cleanup;
+        }
+        if (n == 0) {
+            fprintf(stderr, "ERROR: Unexpected EOF (received %zu/%zu bytes)\n",
+                    recv_len, total_size);
+            free(test_data);
+            free(recv_data);
+            ret = -1;
+            goto cleanup;
+        }
+        recv_len += n;
+    }
+
+    fprintf(stderr, "Received %zu bytes total\n", recv_len);
+
+    // Verify data
+    if (recv_len != total_size) {
+        fprintf(stderr, "ERROR: Length mismatch (sent %zu, received %zu)\n",
+                total_size, recv_len);
+        free(test_data);
+        free(recv_data);
+        ret = -1;
+        goto cleanup;
+    }
+
+    if (memcmp(test_data, recv_data, total_size) != 0) {
+        fprintf(stderr, "ERROR: Data mismatch!\n");
+        fprintf(stderr, "First 16 bytes sent:     ");
+        for (size_t i = 0; i < total_size && i < 16; i++) {
+            fprintf(stderr, "%02x ", test_data[i]);
+        }
+        fprintf(stderr, "\nFirst 16 bytes received: ");
+        for (size_t i = 0; i < recv_len && i < 16; i++) {
+            fprintf(stderr, "%02x ", recv_data[i]);
+        }
+        fprintf(stderr, "\n");
+        free(test_data);
+        free(recv_data);
+        ret = -1;
+        goto cleanup;
+    }
+
+    fprintf(stderr, "\n=== SUCCESS: %zu bytes looped back correctly ===\n", total_size);
+    free(test_data);
+    free(recv_data);
     ret = 0;
 
 cleanup:
@@ -459,7 +475,12 @@ cleanup:
 // ============================================================================
 
 void print_usage(const char *progname) {
-    fprintf(stderr, "Usage: %s [--mode MODE]\n\n", progname);
+    fprintf(stderr, "Usage: %s [OPTIONS]\n\n", progname);
+    fprintf(stderr, "Options:\n");
+    fprintf(stderr, "  --mode MODE          Test mode (default: driver)\n");
+    fprintf(stderr, "  --total-size SIZE    Total bytes to send (default: %d)\n", DEFAULT_TOTAL_SIZE);
+    fprintf(stderr, "  --chunk-size SIZE    Bytes per write_all call (default: %d)\n", DEFAULT_CHUNK_SIZE);
+    fprintf(stderr, "  -h, --help           Show this help message\n\n");
     fprintf(stderr, "Modes:\n");
     fprintf(stderr, "  driver          - Run full test (default)\n");
     fprintf(stderr, "  error-injector  - Pass through framed data\n");
@@ -468,6 +489,8 @@ void print_usage(const char *progname) {
 
 int main(int argc, char *argv[]) {
     test_mode_t mode = MODE_DRIVER;
+    size_t total_size = DEFAULT_TOTAL_SIZE;
+    size_t chunk_size = DEFAULT_CHUNK_SIZE;
 
     // Parse arguments
     for (int i = 1; i < argc; i++) {
@@ -489,6 +512,34 @@ int main(int argc, char *argv[]) {
                 print_usage(argv[0]);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--total-size") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --total-size requires an argument\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            i++;
+            char *endptr;
+            long val = strtol(argv[i], &endptr, 10);
+            if (*endptr != '\0' || val <= 0) {
+                fprintf(stderr, "Error: Invalid total-size '%s'\n", argv[i]);
+                return 1;
+            }
+            total_size = (size_t)val;
+        } else if (strcmp(argv[i], "--chunk-size") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --chunk-size requires an argument\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            i++;
+            char *endptr;
+            long val = strtol(argv[i], &endptr, 10);
+            if (*endptr != '\0' || val <= 0) {
+                fprintf(stderr, "Error: Invalid chunk-size '%s'\n", argv[i]);
+                return 1;
+            }
+            chunk_size = (size_t)val;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -508,7 +559,9 @@ int main(int argc, char *argv[]) {
     switch (mode) {
         case MODE_DRIVER:
             fprintf(stderr, "Running in DRIVER mode\n");
-            result = run_driver_test();
+            fprintf(stderr, "Configuration: total_size=%zu, chunk_size=%zu\n",
+                    total_size, chunk_size);
+            result = run_driver_test(total_size, chunk_size);
             break;
         case MODE_ERROR_INJECTOR:
             fprintf(stderr, "Running in ERROR-INJECTOR mode\n");
