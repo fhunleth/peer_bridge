@@ -1,14 +1,14 @@
 /*
  * test_peer_bridge - Test program for peer_bridge
- * 
+ *
  * This program exercises the peer_bridge subprocess feature by creating
  * a chain of processes that send data through the framing protocol and
  * verify that data comes back intact.
- * 
+ *
  * Architecture:
  *   Driver -> peer_bridge (wrap) -> error-injector -> peer_bridge (unwrap) -> loopback
  *          <- peer_bridge (wrap) <- error-injector <- peer_bridge (unwrap) <- loopback
- * 
+ *
  * Data flow:
  *   1. Driver writes raw test data
  *   2. First peer_bridge wraps it in frames (wrap-device mode)
@@ -17,7 +17,7 @@
  *   5. Loopback echoes raw data back
  *   6. Data flows back through the chain in reverse
  *   7. Driver verifies received data matches sent data (with 100ms timeout)
- * 
+ *
  * Modes:
  *   driver (default)   - Run the full test by spawning the bridge chain
  *   error-injector     - Pass through framed data (no error injection yet)
@@ -78,7 +78,7 @@ ssize_t read_with_timeout(int fd, uint8_t *buf, size_t count, int timeout_ms) {
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN;
-    
+
     int ret = poll(&pfd, 1, timeout_ms);
     if (ret < 0) {
         if (errno == EINTR) return 0;
@@ -89,7 +89,7 @@ ssize_t read_with_timeout(int fd, uint8_t *buf, size_t count, int timeout_ms) {
         errno = ETIMEDOUT;
         return -1;
     }
-    
+
     return read(fd, buf, count);
 }
 
@@ -99,26 +99,26 @@ ssize_t read_with_timeout(int fd, uint8_t *buf, size_t count, int timeout_ms) {
 
 int run_loopback(void) {
     uint8_t buf[MAX_PAYLOAD_SIZE];
-    
+
     // Set stdin to non-blocking
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-    
+
     struct pollfd fds[1];
     fds[0].fd = STDIN_FILENO;
     fds[0].events = POLLIN;
-    
+
     while (running) {
         int ret = poll(fds, 1, 1000);
-        
+
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             return -1;
         }
-        
+
         if (ret == 0) continue;  // Timeout
-        
+
         if (fds[0].revents & POLLIN) {
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n < 0) {
@@ -137,12 +137,12 @@ int run_loopback(void) {
                 }
             }
         }
-        
+
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
         }
     }
-    
+
     return 0;
 }
 
@@ -152,26 +152,26 @@ int run_loopback(void) {
 
 int run_error_injector(void) {
     uint8_t buf[MAX_FRAME_SIZE];
-    
+
     // Set stdin to non-blocking
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-    
+
     struct pollfd fds[1];
     fds[0].fd = STDIN_FILENO;
     fds[0].events = POLLIN;
-    
+
     while (running) {
         int ret = poll(fds, 1, 1000);
-        
+
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             return -1;
         }
-        
+
         if (ret == 0) continue;  // Timeout
-        
+
         if (fds[0].revents & POLLIN) {
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n < 0) {
@@ -190,12 +190,12 @@ int run_error_injector(void) {
                 }
             }
         }
-        
+
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
         }
     }
-    
+
     return 0;
 }
 
@@ -206,12 +206,12 @@ int run_error_injector(void) {
 // Spawn a subprocess and return stdin/stdout fds
 pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd) {
     int stdin_pipe[2], stdout_pipe[2];
-    
+
     if (pipe(stdin_pipe) < 0 || pipe(stdout_pipe) < 0) {
         perror("pipe");
         return -1;
     }
-    
+
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
@@ -221,30 +221,30 @@ pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd) {
         close(stdout_pipe[1]);
         return -1;
     }
-    
+
     if (pid == 0) {
         // Child process
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
-        
+
         dup2(stdin_pipe[0], STDIN_FILENO);
         dup2(stdout_pipe[1], STDOUT_FILENO);
-        
+
         close(stdin_pipe[0]);
         close(stdout_pipe[1]);
-        
+
         execvp(args[0], args);
         perror("execvp");
         exit(1);
     }
-    
+
     // Parent process
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
-    
+
     *stdin_fd = stdin_pipe[1];
     *stdout_fd = stdout_pipe[0];
-    
+
     return pid;
 }
 
@@ -260,9 +260,9 @@ int run_driver_test(void) {
     pid_t bridge_pid = -1;
     int bridge_stdin_fd = -1;
     int bridge_stdout_fd = -1;
-    
+
     fprintf(stderr, "Setting up test chain...\n");
-    
+
     // Build the chain using peer_bridge subprocess feature:
     // driver <-> peer_bridge -m wrap-device [./test_peer_bridge --mode error-injector | ./peer_bridge -m wrap-stdio ./test_peer_bridge --mode loopback]
     //
@@ -273,7 +273,7 @@ int run_driver_test(void) {
     // 4. Another peer_bridge (spawned by shell pipe) unwraps frames and sends raw to loopback
     // 5. loopback echoes raw data back
     // 6. Data flows back through the chain to driver
-    
+
     // Spawn peer_bridge with the entire chain as its subprocess
     // We'll use sh to set up the pipeline
     char *bridge_args[] = {
@@ -282,43 +282,43 @@ int run_driver_test(void) {
         "./test_peer_bridge --mode error-injector | ./peer_bridge -m wrap-stdio ./test_peer_bridge --mode loopback",
         NULL
     };
-    
+
     bridge_pid = spawn_process(bridge_args, &bridge_stdin_fd, &bridge_stdout_fd);
     if (bridge_pid < 0) {
         fprintf(stderr, "Failed to spawn peer_bridge chain\n");
         return -1;
     }
     fprintf(stderr, "Spawned peer_bridge chain (pid %d)\n", bridge_pid);
-    
+
     // Give the chain a moment to fully initialize
     usleep(50000);  // 50ms
-    
+
     // Test with multiple data sizes
     size_t test_sizes[] = {1, 16, 64, 256, 1020};
     int num_tests = sizeof(test_sizes) / sizeof(test_sizes[0]);
-    
+
     for (int test_num = 0; test_num < num_tests; test_num++) {
         size_t test_len = test_sizes[test_num];
         uint8_t test_data[MAX_PAYLOAD_SIZE];
         uint8_t recv_data[MAX_PAYLOAD_SIZE];
-        
+
         // Generate test pattern
         for (size_t i = 0; i < test_len; i++) {
             test_data[i] = (uint8_t)(i & 0xFF);
         }
-        
-        fprintf(stderr, "Test %d/%d: Sending %zu bytes of test data...\n", 
+
+        fprintf(stderr, "Test %d/%d: Sending %zu bytes of test data...\n",
                 test_num + 1, num_tests, test_len);
         if (write_all(bridge_stdin_fd, test_data, test_len) < 0) {
             perror("write test data");
             ret = -1;
             goto cleanup;
         }
-        
+
         // Read back the data with timeout
         size_t recv_len = 0;
         uint64_t start_time = get_time_ms();
-        
+
         while (recv_len < test_len && running) {
             uint64_t elapsed = get_time_ms() - start_time;
             if (elapsed > TEST_TIMEOUT_MS) {
@@ -327,11 +327,11 @@ int run_driver_test(void) {
                 ret = -1;
                 goto cleanup;
             }
-            
+
             int remaining_timeout = TEST_TIMEOUT_MS - (int)elapsed;
             if (remaining_timeout < 0) remaining_timeout = 0;
-            
-            ssize_t n = read_with_timeout(bridge_stdout_fd, recv_data + recv_len, 
+
+            ssize_t n = read_with_timeout(bridge_stdout_fd, recv_data + recv_len,
                                            test_len - recv_len, remaining_timeout);
             if (n < 0) {
                 if (errno == ETIMEDOUT) {
@@ -352,7 +352,7 @@ int run_driver_test(void) {
             }
             recv_len += n;
         }
-        
+
         // Verify data
         if (recv_len != test_len) {
             fprintf(stderr, "ERROR: Length mismatch (sent %zu, received %zu)\n",
@@ -360,7 +360,7 @@ int run_driver_test(void) {
             ret = -1;
             goto cleanup;
         }
-        
+
         if (memcmp(test_data, recv_data, test_len) != 0) {
             fprintf(stderr, "ERROR: Data mismatch!\n");
             fprintf(stderr, "Sent:     ");
@@ -375,25 +375,25 @@ int run_driver_test(void) {
             ret = -1;
             goto cleanup;
         }
-        
-        fprintf(stderr, "Test %d/%d: SUCCESS - %zu bytes looped back correctly\n", 
+
+        fprintf(stderr, "Test %d/%d: SUCCESS - %zu bytes looped back correctly\n",
                 test_num + 1, num_tests, test_len);
     }
-    
+
     fprintf(stderr, "\n=== ALL TESTS PASSED ===\n");
     ret = 0;
-    
+
 cleanup:
     // Close file descriptors
     if (bridge_stdin_fd >= 0) close(bridge_stdin_fd);
     if (bridge_stdout_fd >= 0) close(bridge_stdout_fd);
-    
+
     // Terminate child process
     if (bridge_pid > 0) {
         kill(bridge_pid, SIGTERM);
         waitpid(bridge_pid, NULL, 0);
     }
-    
+
     return ret;
 }
 
@@ -411,7 +411,7 @@ void print_usage(const char *progname) {
 
 int main(int argc, char *argv[]) {
     test_mode_t mode = MODE_DRIVER;
-    
+
     // Parse arguments
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0) {
@@ -441,12 +441,12 @@ int main(int argc, char *argv[]) {
             return 1;
         }
     }
-    
+
     // Set up signal handlers
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     signal(SIGPIPE, SIG_IGN);
-    
+
     int result;
     switch (mode) {
         case MODE_DRIVER:
@@ -465,6 +465,6 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Error: Invalid mode\n");
             return 1;
     }
-    
+
     return result == 0 ? 0 : 1;
 }

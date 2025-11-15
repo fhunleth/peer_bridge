@@ -1,6 +1,6 @@
 /*
  * peer_bridge - A utility to wrap/unwrap stdin/stdout in data frames
- * 
+ *
  * Frame format: [2-byte length][1-byte checksum][payload]
  * - Length: Big-endian 16-bit unsigned integer (includes checksum + payload)
  * - Checksum: Simple XOR checksum of the payload
@@ -100,22 +100,22 @@ int write_frame(int fd, const uint8_t *data, size_t len) {
 
     uint8_t frame[HEADER_SIZE + MAX_PAYLOAD_SIZE];
     uint16_t frame_len = len + 1;  // payload + checksum
-    
+
     // Write length (big-endian)
     frame[0] = (frame_len >> 8) & 0xFF;
     frame[1] = frame_len & 0xFF;
-    
+
     // Calculate and write checksum
     frame[2] = calculate_checksum(data, len);
-    
+
     // Copy payload
     memcpy(frame + HEADER_SIZE, data, len);
-    
+
     // Write entire frame
     if (write_all(fd, frame, HEADER_SIZE + len) < 0) {
         return -1;
     }
-    
+
     return 0;
 }
 
@@ -143,35 +143,35 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
     if (n == 0) {
         return -1;  // EOF
     }
-    
+
     fb->pos += n;
-    
+
     // Try to parse header if we haven't yet
     if (fb->state == 0 && fb->pos >= HEADER_SIZE) {
         uint16_t frame_len = ((uint16_t)fb->buf[0] << 8) | fb->buf[1];
-        
+
         if (frame_len == 0 || frame_len > MAX_FRAME_SIZE - 2) {
             fprintf(stderr, "Error: Invalid frame length: %u\n", frame_len);
             return -1;
         }
-        
+
         fb->frame_len = frame_len;
         fb->state = 1;  // Now reading payload
     }
-    
+
     // Check if we have complete frame
     if (fb->state == 1 && fb->pos >= HEADER_SIZE + fb->frame_len - 1) {
         uint8_t expected_checksum = fb->buf[2];
         size_t payload_len = fb->frame_len - 1;  // frame_len includes checksum
-        
+
         if (payload_len > out_size) {
             fprintf(stderr, "Error: Frame payload too large for buffer\n");
             return -1;
         }
-        
+
         // Copy payload
         memcpy(out_buf, fb->buf + HEADER_SIZE, payload_len);
-        
+
         // Verify checksum
         uint8_t actual_checksum = calculate_checksum(out_buf, payload_len);
         if (actual_checksum != expected_checksum) {
@@ -179,7 +179,7 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
                     expected_checksum, actual_checksum);
             return -1;
         }
-        
+
         // Frame complete - reset buffer for next frame
         size_t frame_total_size = HEADER_SIZE + payload_len;
         if (fb->pos > frame_total_size) {
@@ -191,10 +191,10 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
         }
         fb->frame_len = 0;
         fb->state = 0;
-        
+
         return payload_len;
     }
-    
+
     return 0;  // Need more data
 }
 
@@ -205,35 +205,35 @@ int open_tty(const char *path) {
         perror("open tty");
         return -1;
     }
-    
+
     struct termios tty;
     if (tcgetattr(fd, &tty) < 0) {
         perror("tcgetattr");
         close(fd);
         return -1;
     }
-    
+
     // Set to raw mode
     cfmakeraw(&tty);
-    
+
     if (tcsetattr(fd, TCSANOW, &tty) < 0) {
         perror("tcsetattr");
         close(fd);
         return -1;
     }
-    
+
     return fd;
 }
 
 // Spawn a subprocess and return stdin/stdout fds
 int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
     int stdin_pipe[2], stdout_pipe[2];
-    
+
     if (pipe(stdin_pipe) < 0 || pipe(stdout_pipe) < 0) {
         perror("pipe");
         return -1;
     }
-    
+
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
@@ -243,30 +243,30 @@ int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
         close(stdout_pipe[1]);
         return -1;
     }
-    
+
     if (pid == 0) {
         // Child process
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
-        
+
         dup2(stdin_pipe[0], STDIN_FILENO);
         dup2(stdout_pipe[1], STDOUT_FILENO);
-        
+
         close(stdin_pipe[0]);
         close(stdout_pipe[1]);
-        
+
         execvp(args[0], args);
         perror("execvp");
         exit(1);
     }
-    
+
     // Parent process
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
-    
+
     *stdin_fd = stdin_pipe[1];
     *stdout_fd = stdout_pipe[0];
-    
+
     return pid;
 }
 
@@ -274,7 +274,7 @@ int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
 int run_bridge(bridge_config_t *config) {
     int device_read_fd, device_write_fd;
     int pid = -1;
-    
+
     // Open device or spawn subprocess
     if (config->device_path) {
         device_read_fd = device_write_fd = open_tty(config->device_path);
@@ -290,39 +290,39 @@ int run_bridge(bridge_config_t *config) {
         fprintf(stderr, "Error: No device or subprocess specified\n");
         return -1;
     }
-    
+
     // Set file descriptors to non-blocking mode
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-    
+
     flags = fcntl(device_read_fd, F_GETFL, 0);
     fcntl(device_read_fd, F_SETFL, flags | O_NONBLOCK);
-    
+
     // Initialize frame buffers
     frame_buffer_t stdin_fb, device_fb;
     init_frame_buffer(&stdin_fb);
     init_frame_buffer(&device_fb);
-    
+
     uint8_t buf[MAX_PAYLOAD_SIZE];
-    
+
     // Setup poll structures
     struct pollfd fds[2];
     fds[0].fd = STDIN_FILENO;
     fds[0].events = POLLIN;
     fds[1].fd = device_read_fd;
     fds[1].events = POLLIN;
-    
+
     while (running) {
         int ret = poll(fds, 2, 1000);  // 1 second timeout
-        
+
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             break;
         }
-        
+
         if (ret == 0) continue;  // Timeout
-        
+
         // Handle stdin -> device
         if (fds[0].revents & POLLIN) {
             if (config->mode == MODE_WRAP_STDIO) {
@@ -355,7 +355,7 @@ int run_bridge(bridge_config_t *config) {
                 }
             }
         }
-        
+
         // Handle device -> stdout
         if (fds[1].revents & POLLIN) {
             if (config->mode == MODE_WRAP_STDIO) {
@@ -376,7 +376,7 @@ int run_bridge(bridge_config_t *config) {
                     }
                 }
             } else {
-                // Read frame from device, write raw to stdout  
+                // Read frame from device, write raw to stdout
                 ssize_t n = try_read_frame(device_read_fd, &device_fb, buf, sizeof(buf));
                 if (n < 0) {
                     break;  // Error or EOF
@@ -388,7 +388,7 @@ int run_bridge(bridge_config_t *config) {
                 }
             }
         }
-        
+
         // Check for errors
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
@@ -397,7 +397,7 @@ int run_bridge(bridge_config_t *config) {
             break;
         }
     }
-    
+
     // Cleanup
     if (config->device_path) {
         close(device_read_fd);
@@ -409,7 +409,7 @@ int run_bridge(bridge_config_t *config) {
             waitpid(pid, NULL, 0);
         }
     }
-    
+
     return 0;
 }
 
@@ -434,7 +434,7 @@ int main(int argc, char *argv[]) {
         .subprocess_args = NULL,
         .subprocess_argc = 0
     };
-    
+
     // Parse options
     int opt;
     while ((opt = getopt(argc, argv, "m:d:h")) != -1) {
@@ -461,25 +461,25 @@ int main(int argc, char *argv[]) {
                 return 1;
         }
     }
-    
+
     // Remaining arguments are subprocess command
     if (optind < argc && !config.device_path) {
         config.subprocess_args = &argv[optind];
         config.subprocess_argc = argc - optind;
     }
-    
+
     if (!config.device_path && !config.subprocess_args) {
         fprintf(stderr, "Error: Must specify either device (-d) or command\n");
         print_usage(argv[0]);
         return 1;
     }
-    
+
     if (config.device_path && config.subprocess_args) {
         fprintf(stderr, "Error: Cannot specify both device and command\n");
         print_usage(argv[0]);
         return 1;
     }
-    
+
     // Set up signal handlers
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
@@ -487,8 +487,8 @@ int main(int argc, char *argv[]) {
     // closed pipe. Instead, write() will return -1 with errno set to EPIPE,
     // allowing us to handle the error gracefully.
     signal(SIGPIPE, SIG_IGN);
-    
+
     int result = run_bridge(&config);
-    
+
     return result == 0 ? 0 : 1;
 }
