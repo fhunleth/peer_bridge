@@ -155,50 +155,50 @@ int run_loopback(void) {
 int run_error_injector(void) {
     // The error injector needs to be bidirectional, so it spawns the next
     // stage in the chain and forwards data both ways
-    
+
     // Spawn the next stage: peer_bridge -m wrap-stdio loopback
     char *next_args[] = {
-        "./peer_bridge", "-m", "wrap-stdio",
+        "../src/peer_bridge", "-m", "wrap-stdio",
         "./test_peer_bridge", "--mode", "loopback",
         NULL
     };
-    
+
     int next_stdin_fd, next_stdout_fd;
     pid_t next_pid = spawn_process(next_args, &next_stdin_fd, &next_stdout_fd);
     if (next_pid < 0) {
         fprintf(stderr, "Error injector: Failed to spawn next stage\n");
         return -1;
     }
-    
+
     // Set all file descriptors to non-blocking
     int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-    
+
     flags = fcntl(next_stdout_fd, F_GETFL, 0);
     fcntl(next_stdout_fd, F_SETFL, flags | O_NONBLOCK);
-    
+
     // Buffers for bidirectional forwarding
     uint8_t buf_forward[MAX_FRAME_SIZE];   // stdin -> next process
     uint8_t buf_backward[MAX_FRAME_SIZE];  // next process -> stdout
-    
+
     // Setup poll for bidirectional communication
     struct pollfd fds[2];
     fds[0].fd = STDIN_FILENO;
     fds[0].events = POLLIN;
     fds[1].fd = next_stdout_fd;
     fds[1].events = POLLIN;
-    
+
     while (running) {
         int ret = poll(fds, 2, 1000);
-        
+
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             break;
         }
-        
+
         if (ret == 0) continue;  // Timeout
-        
+
         // Forward direction: stdin -> next process stdin
         if (fds[0].revents & POLLIN) {
             ssize_t n = read(STDIN_FILENO, buf_forward, sizeof(buf_forward));
@@ -218,7 +218,7 @@ int run_error_injector(void) {
                 }
             }
         }
-        
+
         // Backward direction: next process stdout -> stdout
         if (fds[1].revents & POLLIN) {
             ssize_t n = read(next_stdout_fd, buf_backward, sizeof(buf_backward));
@@ -238,7 +238,7 @@ int run_error_injector(void) {
                 }
             }
         }
-        
+
         // Check for errors
         if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
@@ -247,13 +247,13 @@ int run_error_injector(void) {
             break;
         }
     }
-    
+
     // Cleanup
     close(next_stdin_fd);
     close(next_stdout_fd);
     kill(next_pid, SIGTERM);
     waitpid(next_pid, NULL, 0);
-    
+
     return 0;
 }
 
@@ -335,7 +335,7 @@ int run_driver_test(void) {
     // Spawn peer_bridge with error-injector as its subprocess
     // The error injector will spawn the rest of the chain itself
     char *bridge_args[] = {
-        "./peer_bridge", "-m", "wrap-device",
+        "../src/peer_bridge", "-m", "wrap-device",
         "./test_peer_bridge", "--mode", "error-injector",
         NULL
     };
