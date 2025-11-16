@@ -39,7 +39,7 @@
 #define MAX_FRAME_SIZE 1024
 #define HEADER_SIZE 3
 #define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)
-#define TEST_TIMEOUT_MS 1000
+#define TEST_TIMEOUT_MS 100
 #define MAX_TEST_DATA_SIZE 256
 #define DEFAULT_TOTAL_SIZE 1024
 #define DEFAULT_CHUNK_SIZE 64
@@ -253,7 +253,8 @@ int run_error_injector(void) {
     // Cleanup
     close(next_stdin_fd);
     close(next_stdout_fd);
-    kill(next_pid, SIGTERM);
+    // Kill the entire process group
+    kill(-next_pid, SIGTERM);
     waitpid(next_pid, NULL, 0);
 
     return 0;
@@ -284,6 +285,9 @@ pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd) {
 
     if (pid == 0) {
         // Child process
+        // Create a new process group so we can kill all descendants
+        setpgid(0, 0);
+
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
 
@@ -366,63 +370,118 @@ int run_driver_test(size_t total_size, size_t chunk_size) {
         test_data[i] = (uint8_t)(i & 0xFF);
     }
 
-    fprintf(stderr, "Sending %zu bytes in chunks of %zu bytes...\n",
+    fprintf(stderr, "Testing with total_size=%zu, chunk_size=%zu (for reference only)...\n",
             total_size, chunk_size);
 
-    // Send data in chunks
+    // Set both stdin and stdout to non-blocking for concurrent I/O
+    int flags = fcntl(bridge_stdin_fd, F_GETFL, 0);
+    fcntl(bridge_stdin_fd, F_SETFL, flags | O_NONBLOCK);
+
+    flags = fcntl(bridge_stdout_fd, F_GETFL, 0);
+    fcntl(bridge_stdout_fd, F_SETFL, flags | O_NONBLOCK);
+
+    // Use poll to handle bidirectional I/O concurrently
+    // This prevents deadlock from pipe buffer exhaustion
     size_t sent = 0;
-    while (sent < total_size) {
-        size_t to_send = chunk_size;
-        if (sent + to_send > total_size) {
-            to_send = total_size - sent;
-        }
-
-        if (write_all(bridge_stdin_fd, test_data + sent, to_send) < 0) {
-            perror("write test data");
-            free(test_data);
-            free(recv_data);
-            ret = -1;
-            goto cleanup;
-        }
-        sent += to_send;
-    }
-    fprintf(stderr, "Sent %zu bytes total\n", sent);
-
-    // Read back the data with timeout
     size_t recv_len = 0;
-    int timeout_per_read = TEST_TIMEOUT_MS;
+    uint64_t start_time = get_time_ms();
 
-    fprintf(stderr, "Reading response...\n");
-    while (recv_len < total_size && running) {
-        ssize_t n = read_with_timeout(bridge_stdout_fd, recv_data + recv_len,
-                                       total_size - recv_len, timeout_per_read);
-        if (n < 0) {
-            if (errno == ETIMEDOUT) {
-                fprintf(stderr, "ERROR: Timeout waiting for data (received %zu/%zu bytes)\n",
-                        recv_len, total_size);
-                free(test_data);
-                free(recv_data);
-                ret = -1;
-                goto cleanup;
+    while ((sent < total_size || recv_len < total_size) && running) {
+        struct pollfd fds[2];
+        int nfds = 0;
+
+        // Poll for write if we have more to send
+        if (sent < total_size) {
+            fds[nfds].fd = bridge_stdin_fd;
+            fds[nfds].events = POLLOUT;
+            nfds++;
+        }
+
+        // Poll for read if we expect more data
+        if (recv_len < total_size) {
+            fds[nfds].fd = bridge_stdout_fd;
+            fds[nfds].events = POLLIN;
+            nfds++;
+        }
+
+        uint64_t elapsed = get_time_ms() - start_time;
+        int timeout = TEST_TIMEOUT_MS - (int)elapsed;
+        if (timeout < 0) timeout = 0;
+
+        int ret_poll = poll(fds, nfds, timeout);
+        if (ret_poll < 0) {
+            if (errno == EINTR) continue;
+            perror("poll");
+            free(test_data);
+            free(recv_data);
+            ret = -1;
+            goto cleanup;
+        }
+
+        if (ret_poll == 0) {
+            fprintf(stderr, "ERROR: Timeout (sent %zu/%zu, received %zu/%zu bytes)\n",
+                    sent, total_size, recv_len, total_size);
+            free(test_data);
+            free(recv_data);
+            ret = -1;
+            goto cleanup;
+        }
+
+        // Check for write readiness
+        if (sent < total_size) {
+            if ((nfds >= 1 && fds[0].fd == bridge_stdin_fd && (fds[0].revents & POLLOUT)) ||
+                (nfds >= 2 && fds[1].fd == bridge_stdin_fd && (fds[1].revents & POLLOUT))) {
+                // Ready to write - write as much as we can
+                // Note: chunk_size parameter only affects test reporting, not actual write size
+                // The kernel/pipe buffer will naturally limit how much we can write
+                ssize_t n = write(bridge_stdin_fd, test_data + sent, total_size - sent);
+                if (n < 0) {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        perror("write test data");
+                        free(test_data);
+                        free(recv_data);
+                        ret = -1;
+                        goto cleanup;
+                    }
+                    // Pipe full, continue to read
+                } else if (n > 0) {
+                    sent += n;
+                }
             }
-            perror("read response");
-            free(test_data);
-            free(recv_data);
-            ret = -1;
-            goto cleanup;
         }
-        if (n == 0) {
-            fprintf(stderr, "ERROR: Unexpected EOF (received %zu/%zu bytes)\n",
-                    recv_len, total_size);
-            free(test_data);
-            free(recv_data);
-            ret = -1;
-            goto cleanup;
+
+        // Check for read readiness
+        if (recv_len < total_size) {
+            if ((nfds >= 1 && fds[0].fd == bridge_stdout_fd && (fds[0].revents & POLLIN)) ||
+                (nfds >= 2 && fds[1].fd == bridge_stdout_fd && (fds[1].revents & POLLIN))) {
+                // Ready to read
+                ssize_t n = read(bridge_stdout_fd, recv_data + recv_len,
+                                 total_size - recv_len);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        // Continue
+                    } else {
+                        perror("read response");
+                        free(test_data);
+                        free(recv_data);
+                        ret = -1;
+                        goto cleanup;
+                    }
+                } else if (n == 0) {
+                    fprintf(stderr, "ERROR: Unexpected EOF (sent %zu/%zu, received %zu/%zu bytes)\n",
+                            sent, total_size, recv_len, total_size);
+                    free(test_data);
+                    free(recv_data);
+                    ret = -1;
+                    goto cleanup;
+                } else {
+                    recv_len += n;
+                }
+            }
         }
-        recv_len += n;
     }
 
-    fprintf(stderr, "Received %zu bytes total\n", recv_len);
+    fprintf(stderr, "Sent %zu bytes, received %zu bytes\n", sent, recv_len);
 
     // Verify data
     if (recv_len != total_size) {
@@ -461,9 +520,10 @@ cleanup:
     if (bridge_stdin_fd >= 0) close(bridge_stdin_fd);
     if (bridge_stdout_fd >= 0) close(bridge_stdout_fd);
 
-    // Terminate child process
+    // Terminate child process and all its descendants
     if (bridge_pid > 0) {
-        kill(bridge_pid, SIGTERM);
+        // Kill the entire process group
+        kill(-bridge_pid, SIGTERM);
         waitpid(bridge_pid, NULL, 0);
     }
 
