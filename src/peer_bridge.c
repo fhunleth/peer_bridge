@@ -19,6 +19,7 @@
 #include <termios.h>
 #include <signal.h>
 #include <stdint.h>
+#include <getopt.h>
 
 #include "comm.h"
 
@@ -34,13 +35,8 @@ typedef struct {
     int state;            // 0 = reading header, 1 = reading payload
 } frame_buffer_t;
 
-typedef enum {
-    MODE_WRAP_STDIO,    // stdin/stdout use frames, device is raw
-    MODE_WRAP_DEVICE    // stdin/stdout are raw, device uses frames
-} bridge_mode_t;
-
 typedef struct {
-    bridge_mode_t mode;
+    bool wrap;
     char *device_path;
     char **subprocess_args;
     int subprocess_argc;
@@ -274,6 +270,9 @@ int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
 
 // Main bridge loop
 int run_bridge(bridge_config_t *config) {
+    int wrapped_side_read_fd, wrapped_side_write_fd;
+    int unwrapped_side_read_fd, unwrapped_side_write_fd;
+
     int device_read_fd, device_write_fd;
     int pid = -1;
 
@@ -301,17 +300,31 @@ int run_bridge(bridge_config_t *config) {
     fcntl(device_read_fd, F_SETFL, flags | O_NONBLOCK);
 
     // Initialize frame buffers
-    frame_buffer_t stdin_fb, device_fb;
-    init_frame_buffer(&stdin_fb);
-    init_frame_buffer(&device_fb);
+    frame_buffer_t fb;
+    init_frame_buffer(&fb);
+
+    // Sides
+    if (config->wrap) {
+        // stdin/stdout are raw, device uses frames
+        wrapped_side_read_fd = device_read_fd;
+        wrapped_side_write_fd = device_write_fd;
+        unwrapped_side_read_fd = STDIN_FILENO;
+        unwrapped_side_write_fd = STDOUT_FILENO;
+    } else {
+        // stdin/stdout use frames, device is raw
+        wrapped_side_read_fd = STDIN_FILENO;
+        wrapped_side_write_fd = STDOUT_FILENO;
+        unwrapped_side_read_fd = device_read_fd;
+        unwrapped_side_write_fd = device_write_fd;
+    }
 
     uint8_t buf[MAX_PAYLOAD_SIZE];
 
     // Setup poll structures
     struct pollfd fds[2];
-    fds[0].fd = STDIN_FILENO;
+    fds[0].fd = unwrapped_side_read_fd;
     fds[0].events = POLLIN;
-    fds[1].fd = device_read_fd;
+    fds[1].fd = wrapped_side_read_fd;
     fds[1].events = POLLIN;
 
     while (running) {
@@ -325,68 +338,34 @@ int run_bridge(bridge_config_t *config) {
 
         if (ret == 0) continue;  // Timeout
 
-        // Handle stdin -> device
+        // Handle unwrapped -> wrapped
         if (fds[0].revents & POLLIN) {
-            if (config->mode == MODE_WRAP_STDIO) {
-                // Read frame from stdin, write raw to device
-                ssize_t n = try_read_frame(STDIN_FILENO, &stdin_fb, buf, sizeof(buf));
-                if (n < 0) {
-                    break;  // Error or EOF
-                } else if (n > 0) {
-                    if (write_all(device_write_fd, buf, n) < 0) {
-                        perror("write to device");
-                        break;
-                    }
-                }
-            } else {
-                // Read raw from stdin, write frame to device
-                ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-                if (n < 0) {
-                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                        perror("read stdin");
-                        break;
-                    }
-                } else if (n == 0) {
-                    // EOF on stdin
+            ssize_t n = read(unwrapped_side_read_fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("read stdin");
                     break;
-                } else {
-                    if (write_frame(device_write_fd, buf, n) < 0) {
-                        fprintf(stderr, "Error writing frame to device\n");
-                        break;
-                    }
+                }
+            } else if (n == 0) {
+                // EOF on stdin
+                break;
+            } else {
+                if (write_frame(wrapped_side_write_fd, buf, n) < 0) {
+                    fprintf(stderr, "Error writing frame to device\n");
+                    break;
                 }
             }
         }
 
-        // Handle device -> stdout
+        // Handle wrapped -> unwrapped
         if (fds[1].revents & POLLIN) {
-            if (config->mode == MODE_WRAP_STDIO) {
-                // Read raw from device, write frame to stdout
-                ssize_t n = read(device_read_fd, buf, sizeof(buf));
-                if (n < 0) {
-                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                        perror("read device");
-                        break;
-                    }
-                } else if (n == 0) {
-                    // EOF on device
+            ssize_t n = try_read_frame(wrapped_side_read_fd, &fb, buf, sizeof(buf));
+            if (n < 0) {
+                break;  // Error or EOF
+            } else if (n > 0) {
+                if (write_all(unwrapped_side_write_fd, buf, n) < 0) {
+                    perror("write to device");
                     break;
-                } else {
-                    if (write_frame(STDOUT_FILENO, buf, n) < 0) {
-                        fprintf(stderr, "Error writing frame to stdout\n");
-                        break;
-                    }
-                }
-            } else {
-                // Read frame from device, write raw to stdout
-                ssize_t n = try_read_frame(device_read_fd, &device_fb, buf, sizeof(buf));
-                if (n < 0) {
-                    break;  // Error or EOF
-                } else if (n > 0) {
-                    if (write_all(STDOUT_FILENO, buf, n) < 0) {
-                        perror("write stdout");
-                        break;
-                    }
                 }
             }
         }
@@ -415,42 +394,42 @@ int run_bridge(bridge_config_t *config) {
     return 0;
 }
 
-void print_usage(const char *progname) {
-    fprintf(stderr, "Usage: %s [OPTIONS] <device|command...>\n\n", progname);
+void print_usage(const char *progname)
+{
+    fprintf(stderr, "Usage: %s [OPTIONS] [command...]\n\n", progname);
     fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  -m MODE    Bridge mode:\n");
-    fprintf(stderr, "             wrap-device  - Wrap device/subprocess, stdin/stdout is raw (default)\n");
-    fprintf(stderr, "             wrap-stdio   - Wrap stdin/stdout, device/subprocess is raw\n");
-    fprintf(stderr, "  -d DEVICE  Use TTY device instead of subprocess\n");
-    fprintf(stderr, "  -h         Show this help message\n\n");
-    fprintf(stderr, "Examples:\n");
-    fprintf(stderr, "  %s -d /dev/ttyUSB0\n", progname);
-    fprintf(stderr, "  %s cat\n", progname);
-    fprintf(stderr, "  %s -m wrap-stdio python3 script.py\n", progname);
+    fprintf(stderr, "  --wrap         stdin/stdout is raw\n");
+    fprintf(stderr, "  --unwrap       stdin/stdout uses frames\n");
+    fprintf(stderr, "  -d, --device DEVICE  Use TTY device instead of subprocess\n");
+    fprintf(stderr, "  -h, --help     Show this help message\n\n");
 }
 
 int main(int argc, char *argv[]) {
     bridge_config_t config = {
-        .mode = MODE_WRAP_DEVICE,  // Default: raw on stdio, frames on device
+        .wrap = true,
         .device_path = NULL,
         .subprocess_args = NULL,
         .subprocess_argc = 0
     };
 
+    static struct option long_options[] = {
+        {"wrap",    no_argument,       0, 'w'},
+        {"unwrap",  no_argument,       0, 'u'},
+        {"device",  required_argument, 0, 'd'},
+        {"help",    no_argument,       0, 'h'},
+        {0, 0, 0, 0}
+    };
+
     // Parse options
     int opt;
-    while ((opt = getopt(argc, argv, "m:d:h")) != -1) {
+    int option_index = 0;
+    while ((opt = getopt_long(argc, argv, "d:h", long_options, &option_index)) != -1) {
         switch (opt) {
-            case 'm':
-                if (strcmp(optarg, "wrap-stdio") == 0) {
-                    config.mode = MODE_WRAP_STDIO;
-                } else if (strcmp(optarg, "wrap-device") == 0) {
-                    config.mode = MODE_WRAP_DEVICE;
-                } else {
-                    fprintf(stderr, "Error: Invalid mode '%s'\n", optarg);
-                    print_usage(argv[0]);
-                    return 1;
-                }
+            case 'w':
+                config.wrap = true;
+                break;
+            case 'u':
+                config.wrap = false;
                 break;
             case 'd':
                 config.device_path = optarg;
