@@ -20,6 +20,8 @@
 #include <signal.h>
 #include <stdint.h>
 
+#include "comm.h"
+
 #define MAX_FRAME_SIZE 1024
 #define HEADER_SIZE 3  // 2 bytes length + 1 byte checksum
 #define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)  // Max payload size
