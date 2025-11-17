@@ -23,26 +23,52 @@ enum frame_type {
 
 struct comm;
 
+struct comm_config {
+    int frame_timeout_ms;
+    int ack_timeout_ms;
+    int keepalive_interval_ms;
+    int max_retries;
+
+    // User-defined cookie passed to callbacks
+    void *cookie;
+
+    // Callback when the communication link is established
+    void (*on_connected)(void *cookie);
+
+    // Callback when application data is received. Return <0 on error.
+    int (*on_link_data)(void *cookie, enum frame_type type, const uint8_t *data, size_t len);
+
+    // Callback when the connection is closed either intentionally or due to error
+    void (*on_disconnected)(void *cookie);
+
+    // Write bytes to the raw side. All bytes should be written. Return <0 on error.
+    // Note that the number of bytes written are throttled by waiting for acknowledgements
+    // and retransmission times.
+    int (*write_raw_data)(void *cookie, const uint8_t *data, size_t len);
+
+    // Return the current time in milliseconds. Must be monotonic.
+    uint64_t (*get_time_ms)(void *cookie);
+
+    // Custom logging function. Defaults to stderr.
+    void (*log)(void *cookie, const char *fmt, ...);
+};
+
 // Initialize the communication structure.
-int comm_init(struct comm *comm);
+struct comm *comm_alloc(const struct comm_config *config);
+void comm_free(struct comm *comm);
 
 // True if it's ok to call comm_send_data.
 // If false, then the caller should either buffer data, apply backpressure, or drop.
 bool comm_ready_to_send(struct comm *comm);
 
-// True if it's ok to call comm_process to receive data.
-// If false, then caller should either buffer incoming data, apply backpressure, or drop.
-// This will normally be true unless the application hasn't processed incoming data.
-bool comm_ready_to_receive(struct comm *comm);
-
 // Send data over the communication link.
-int comm_send_data(struct comm *comm, const uint8_t *data, size_t len);
+int comm_send_data(struct comm *comm, enum frame_type type, const uint8_t *data, size_t len);
 
-// Get the timeout (in milliseconds) until comm_process must be called.
-int comm_next_timeout_ms(struct comm *comm);
+// Return conditions for setting up poll() or select()
+int comm_prepare_to_wait(struct comm *comm, bool *wait_for_link_ready, int *timeout_ms);
 
 // Process incoming data. If a timeout occurred, input_len should be zero.
-int comm_process(struct comm *comm, int time_ms, const uint8_t *input, size_t input_len);
+int comm_process(struct comm *comm, const uint8_t *input, size_t input_len);
 
 // Start trying to connect. Connection proceeds asynchronously and is reported via on_connected callback
 // or by polling comm_ready_to_send().

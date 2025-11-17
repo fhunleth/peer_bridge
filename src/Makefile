@@ -16,7 +16,7 @@ OBJECTS = $(SOURCES:.c=.o)
 all: $(TARGETS)
 
 peer_bridge: $(OBJECTS)
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -o $@ $^
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@

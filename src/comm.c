@@ -1,6 +1,7 @@
 #include "comm.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define COMM_MAX_OVERHEAD 10  // Estimated max overhead for framing
@@ -58,24 +59,7 @@ struct transport_data {
 };
 
 struct comm {
-    int frame_timeout_ms;
-    int ack_timeout_ms;
-    int keepalive_interval_ms;
-    int max_retries;
-
-    // Called when the communication link is established
-    void (*on_connected)(struct comm *comm);
-
-    // Called when application data is received
-    void (*on_data_received)(struct comm *comm, enum frame_type type, const uint8_t *data, size_t len);
-
-    // Called when the connection is closed either intentionally or due to error
-    void (*on_closed)(struct comm *comm);
-
-    // Custom logging function. Defaults to stderr.
-    void (*log)(struct comm *comm, const char *fmt, ...);
-
-
+    struct comm_config config;
     struct link_data link;
     struct transport_data transport;
 };
@@ -113,9 +97,9 @@ static uint32_t crc32(const uint8_t *data, size_t len)
     return ~crc;
 }
 
-static void default_log(struct comm *comm, const char *fmt, ...)
+static void default_log(void *cookie, const char *fmt, ...)
 {
-    (void)comm;
+    (void)cookie;
     va_list args;
     va_start(args, fmt);
     vfprintf(stderr, fmt, args);
@@ -154,7 +138,7 @@ static void queue_frame(struct comm *comm, enum frame_type frame_type, uint8_t s
 {
     size_t max_frame_size = sizeof(comm->link.tx_buffer) - comm->link.tx_len;
     if (len + COMM_MAX_OVERHEAD > max_frame_size) {
-        comm->log(comm, "Error: Frame too large to queue (%zu bytes)\n", len);
+        comm->config.log(comm, "Error: Frame too large to queue (%zu bytes)\n", len);
         return;
     }
 
@@ -171,18 +155,18 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     switch (comm->transport.state | event) {
     case TS_CONNECTING | TE_TIMEOUT:
         // TODO: Send connect_req message
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         break;
     case TS_CONNECTING | TE_RECEIVED_CONNECT_ACK:
         // TODO: Send confirm message
         comm->transport.next_tx_id = 0;
         comm->transport.next_rx_id = 0;
-        comm->transport.next_timeout_ms = comm->keepalive_interval_ms;
+        comm->transport.next_timeout_ms = comm->config.keepalive_interval_ms;
         comm->transport.state = TS_IDLE;
         break;
     case TS_CONNECTING | TE_RECEIVED_CONNECT:
         // TODO: Send connect_ack message
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         comm->transport.state = TS_CONFIRMING;
         break;
     case TS_CONNECTING | TE_DISCONNECT:
@@ -197,12 +181,12 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CONFIRMING | TE_RECEIVED_CONFIRM:
         comm->transport.next_tx_id = 0;
         comm->transport.next_rx_id = 0;
-        comm->transport.next_timeout_ms = comm->keepalive_interval_ms;
+        comm->transport.next_timeout_ms = comm->config.keepalive_interval_ms;
         comm->transport.state = TS_IDLE;
         break;
     case TS_CONFIRMING | TE_TIMEOUT:
         // TODO: Resend connect_ack message
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         break;
     case TS_CONFIRMING | TE_DISCONNECT:
         // TODO: Send disconnect message
@@ -219,7 +203,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_IDLE | TE_DISCONNECT:
         // TODO: Send disconnect message
         comm->transport.state = TS_CLOSING;
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         break;
     case TS_IDLE | TE_CONNECT: break;
     case TS_IDLE | TE_RECEIVED_DATA_ACK: break;
@@ -229,17 +213,17 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         break;
     case TS_WAITING_FOR_ACK | TE_RECEIVED_DATA_ACK:
         comm->transport.state = TS_IDLE;
-        comm->transport.next_timeout_ms = comm->keepalive_interval_ms;
+        comm->transport.next_timeout_ms = comm->config.keepalive_interval_ms;
         break;
     case TS_WAITING_FOR_ACK | TE_TIMEOUT:
         // TODO: Resend data frame
         comm->transport.retry_count++;
-        comm->transport.next_timeout_ms = comm->keepalive_interval_ms;
+        comm->transport.next_timeout_ms = comm->config.keepalive_interval_ms;
         break;
     case TS_WAITING_FOR_ACK | TE_DISCONNECT:
         // TODO: Send disconnect message
         comm->transport.state = TS_CLOSING;
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         break;
     case TS_WAITING_FOR_ACK | TE_CONNECT: break;
 
@@ -252,7 +236,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CLOSING | TE_CONNECT:
         // TODO: Send connect_req message
         comm->transport.state = TS_CONNECTING;
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         break;
     case TS_CLOSING | TE_RECEIVED_DATA: break;
     case TS_CLOSING | TE_RECEIVED_DATA_ACK: break;
@@ -260,7 +244,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CLOSED | TE_CONNECT:
         // TODO: Send connect_req message
         comm->transport.state = TS_CONNECTING;
-        comm->transport.next_timeout_ms = comm->ack_timeout_ms;
+        comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
         break;
     case TS_CLOSED | TE_RECEIVED_DISCONNECT:
         // TODO: Send disconnect_ack message
@@ -270,24 +254,32 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CLOSED | TE_RECEIVED_DATA_ACK: break;
 
     default:
-        comm->log(comm, "Unhandled transport event: state %d, event %d\n", comm->transport.state, event);
+        comm->config.log(comm, "Unhandled transport event: state %d, event %d\n", comm->transport.state, event);
         break;
     }
 }
 
-int comm_init(struct comm *comm)
+struct comm *comm_alloc(const struct comm_config *config)
 {
+    struct comm *comm = (struct comm *)malloc(sizeof(struct comm));
+    if (!comm)
+        return NULL;
+
     memset(comm, 0, sizeof(struct comm));
-    comm->frame_timeout_ms = 500;
-    comm->ack_timeout_ms = 300;
-    comm->keepalive_interval_ms = 30000;
-    comm->max_retries = 5;
-    comm->log = default_log;
+    memcpy(&comm->config, config, sizeof(struct comm_config));
+
+    if (!comm->config.log)
+        comm->config.log = default_log;
 
     comm->link.state = LINK_STATE_SCANNING;
     comm->transport.state = TS_CLOSED;
 
-    return 0;
+    return comm;
+}
+
+void comm_free(struct comm *comm)
+{
+    free(comm);
 }
 
 bool comm_ready_to_send(struct comm *comm)
@@ -295,11 +287,42 @@ bool comm_ready_to_send(struct comm *comm)
     return comm->transport.state == TS_IDLE;
 }
 
-bool comm_ready_to_receive(struct comm *comm)
+static inline int min_int(int a, int b) {
+    return a < b ? a : b;
+}
+
+int comm_prepare_to_wait(struct comm *comm, bool *wait_for_link_ready, int *timeout_ms)
 {
-    (void)comm;
-    // TODO
-    return true;
+    *wait_for_link_ready = comm->transport.state == TS_IDLE;
+    if (comm->transport.next_timeout_ms < 0)
+        *timeout_ms = comm->link.next_timeout_ms;
+    else if (comm->link.next_timeout_ms < 0)
+        *timeout_ms = comm->transport.next_timeout_ms;
+    else
+        *timeout_ms = min_int(comm->link.next_timeout_ms, comm->transport.next_timeout_ms);
+    return 0;
+}
+
+int comm_process(struct comm *comm, const uint8_t *input, size_t input_len)
+{
+    // Process incoming data
+    return 0;
+}
+
+int comm_send_data(struct comm *comm, enum frame_type type, const uint8_t *data, size_t len)
+{
+    if (!comm_ready_to_send(comm)) {
+        comm->config.log(comm, "Error: Not ready to send data\n");
+        return -1;
+    }
+
+    queue_frame(comm, type, comm->transport.next_tx_id, data, len);
+    comm->transport.next_tx_id = (comm->transport.next_tx_id + 1) & 0x0F;
+    comm->transport.state = TS_WAITING_FOR_ACK;
+    comm->transport.next_timeout_ms = comm->config.ack_timeout_ms;
+    comm->transport.retry_count = 0;
+
+    return 0;
 }
 
 int comm_connect(struct comm *comm)
