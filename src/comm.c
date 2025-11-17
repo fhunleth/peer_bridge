@@ -1,6 +1,9 @@
 #include "comm.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
+
+#define COMM_MAX_OVERHEAD 10  // Estimated max overhead for framing
 
 /// The value for the first start of frame byte.
 #define MB_FRAME_SOF1 (0x55)
@@ -15,13 +18,36 @@ enum link_state {
 
 struct link_data {
     enum link_state state;
-    uint8_t rx_buffer[MAX_PAYLOAD_SIZE];
-    uint8_t tx_buffer[MAX_PAYLOAD_SIZE];
-    size_t rx_index;
-    size_t tx_index;
+    uint8_t rx_buffer[COMM_MAX_PAYLOAD_SIZE];
+    uint8_t tx_buffer[COMM_MAX_PAYLOAD_SIZE];
+    size_t rx_pos;
+    size_t rx_len;
+    size_t tx_pos;
+    size_t tx_len;
     int next_timeout_ms;
 };
 
+enum transport_state {
+    TS_CONNECTING = 0x10,
+    TS_CONFIRMING = 0x20,
+    TS_IDLE = 0x30,
+    TS_WAITING_FOR_ACK = 0x40,
+    TS_CLOSING = 0x50,
+    TS_CLOSED = 0x60
+};
+
+enum transport_event {
+    TE_RECEIVED_CONNECT = 0x01,
+    TE_RECEIVED_CONNECT_ACK = 0x02,
+    TE_RECEIVED_CONFIRM = 0x04,
+    TE_RECEIVED_DISCONNECT = 0x05,
+    TE_RECEIVED_DISCONNECT_ACK = 0x06,
+    TE_RECEIVED_DATA_ACK = 0x07,
+    TE_RECEIVED_DATA = 0x08,
+    TE_CONNECT,
+    TE_DISCONNECT,
+    TE_TIMEOUT = 0x03
+};
 
 struct transport_data {
     enum transport_state state;
@@ -123,37 +149,20 @@ static int encode_frame(enum frame_type frame_type,
     }
 }
 
-enum transport_state {
-    TS_CONNECTING = 0x10,
-    TS_CONFIRMING = 0x20,
-    TS_IDLE = 0x30,
-    TS_WAITING_FOR_ACK = 0x40,
-    TS_CLOSING = 0x50,
-    TS_CLOSED = 0x60
-};
-
-enum transport_event {
-    TE_RECEIVED_CONNECT = 0x01,
-    TE_RECEIVED_CONNECT_ACK = 0x02,
-    TE_RECEIVED_CONFIRM = 0x04,
-    TE_RECEIVED_DISCONNECT = 0x05,
-    TE_RECEIVED_DISCONNECT_ACK = 0x06,
-    TE_RECEIVED_DATA_ACK = 0x07,
-    TE_RECEIVED_DATA = 0x08,
-    TE_CONNECT,
-    TE_DISCONNECT,
-    TE_TIMEOUT = 0x03
-};
-
 static void queue_frame(struct comm *comm, enum frame_type frame_type, uint8_t sequence_number,
                         const uint8_t *data, size_t len)
 {
-    int max_frame_size = sizeof(comm->link.tx_buffer) - comm->link.tx_index;
-    int len = encode_frame(frame_type,
+    size_t max_frame_size = sizeof(comm->link.tx_buffer) - comm->link.tx_len;
+    if (len + COMM_MAX_OVERHEAD > max_frame_size) {
+        comm->log(comm, "Error: Frame too large to queue (%zu bytes)\n", len);
+        return;
+    }
+
+    int encoded_len = encode_frame(frame_type,
                  sequence_number,
                  data, len,
-                 &comm->link.tx_buffer[comm->link.tx_index]);
-    comm->link.tx_index += len;
+                 &comm->link.tx_buffer[comm->link.tx_len]);
+    comm->link.tx_len += encoded_len;
 }
 
 
@@ -263,6 +272,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     default:
         comm->log(comm, "Unhandled transport event: state %d, event %d\n", comm->transport.state, event);
         break;
+    }
 }
 
 int comm_init(struct comm *comm)
@@ -287,18 +297,19 @@ bool comm_ready_to_send(struct comm *comm)
 
 bool comm_ready_to_receive(struct comm *comm)
 {
+    (void)comm;
     // TODO
     return true;
 }
 
 int comm_connect(struct comm *comm)
 {
-    comm_process_event(comm, TE_CONNECT);
+    handle_transport_event(comm, TE_CONNECT);
     return 0;
 }
 
 int comm_disconnect(struct comm *comm)
 {
-    comm_process_event(comm, TE_DISCONNECT);
+    handle_transport_event(comm, TE_DISCONNECT);
     return 0;
 }
