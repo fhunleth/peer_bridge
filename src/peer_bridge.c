@@ -40,10 +40,49 @@ struct bridge_state {
 // Global flag for signal handling
 static volatile sig_atomic_t running = 1;
 
+// Global terminal state for restoration
+static struct termios stdin_original_termios;
+static bool stdin_termios_saved = false;
+
 static void signal_handler(int signo)
 {
     (void)signo;
     running = 0;
+}
+
+// Restore stdin terminal settings
+static void restore_stdin_termios(void)
+{
+    if (stdin_termios_saved) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &stdin_original_termios);
+        stdin_termios_saved = false;
+    }
+}
+
+static int set_stdin_raw(void)
+{
+    // Only apply to terminals
+    if (!isatty(STDIN_FILENO))
+        return 0;
+
+    if (tcgetattr(STDIN_FILENO, &stdin_original_termios) < 0) {
+        perror("tcgetattr stdin");
+        return -1;
+    }
+    stdin_termios_saved = true;
+
+    struct termios raw = stdin_original_termios;
+    cfmakeraw(&raw);
+
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) < 0) {
+        perror("tcsetattr stdin");
+        return -1;
+    }
+
+    // Register cleanup handler
+    atexit(restore_stdin_termios);
+
+    return 0;
 }
 
 static int write_all(int fd, const uint8_t *buf, size_t count)
@@ -181,6 +220,11 @@ static int run_bridge(bridge_config_t *config)
     int device_read_fd, device_write_fd;
     int pid = -1;
 
+    // Set stdin to raw mode if it's a terminal
+    if (set_stdin_raw() < 0) {
+        return -1;
+    }
+
     // Open device or spawn subprocess
     if (config->device_path) {
         device_read_fd = device_write_fd = open_tty(config->device_path);
@@ -313,6 +357,8 @@ static int run_bridge(bridge_config_t *config)
             waitpid(pid, NULL, 0);
         }
     }
+
+    restore_stdin_termios();
 
     return 0;
 }
