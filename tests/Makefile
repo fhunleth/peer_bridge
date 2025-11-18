@@ -16,7 +16,21 @@ test_peer_bridge: test_peer_bridge.o
 	$(CC) $(CFLAGS) -c $< -o $@
 
 check: test_peer_bridge
+	@echo "========================================"
+	@echo "Running all peer_bridge tests"
+	@echo "========================================"
+	@echo ""
 	./run_tests.sh
+	@echo ""
+	@echo "========================================"
+	@echo "Running error injection verification"
+	@echo "========================================"
+	@echo ""
+	./verify_errors.sh
+	@echo ""
+	@echo "========================================"
+	@echo "All test suites completed successfully!"
+	@echo "========================================"
 
 clean:
 	rm -f $(OBJECTS) $(TARGETS)
