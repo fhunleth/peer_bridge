@@ -19,7 +19,6 @@
 #include <termios.h>
 #include <signal.h>
 #include <stdint.h>
-#include <getopt.h>
 #include <time.h>
 
 #include "comm.h"
@@ -323,55 +322,55 @@ static void print_usage(const char *progname)
     fprintf(stderr, "Usage: %s [OPTIONS] [command...]\n\n", progname);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  --wrap         stdin/stdout is raw\n");
-    fprintf(stderr, "  --unwrap       stdin/stdout uses frames\n");
+    fprintf(stderr, "  --unwrap       stdin/stdout uses frames (default)\n");
     fprintf(stderr, "  -d, --device DEVICE  Use TTY device instead of subprocess\n");
     fprintf(stderr, "  -h, --help     Show this help message\n\n");
+    fprintf(stderr, "If no options are provided, runs in unwrap mode with the specified command.\n");
 }
 
 int main(int argc, char *argv[])
 {
     bridge_config_t config = {
-        .wrap = true,
+        .wrap = false,
         .device_path = NULL,
         .subprocess_args = NULL,
         .subprocess_argc = 0
     };
 
-    static struct option long_options[] = {
-        {"wrap",    no_argument,       0, 'w'},
-        {"unwrap",  no_argument,       0, 'u'},
-        {"device",  required_argument, 0, 'd'},
-        {"help",    no_argument,       0, 'h'},
-        {0, 0, 0, 0}
-    };
-
-    // Parse options
-    int opt;
-    int option_index = 0;
-    while ((opt = getopt_long(argc, argv, "d:h", long_options, &option_index)) != -1) {
-        switch (opt) {
-            case 'w':
-                config.wrap = true;
-                break;
-            case 'u':
-                config.wrap = false;
-                break;
-            case 'd':
-                config.device_path = optarg;
-                break;
-            case 'h':
-                print_usage(argv[0]);
-                return 0;
-            default:
+    // Parse options manually to avoid consuming subprocess arguments
+    int i = 1;
+    while (i < argc) {
+        if (strcmp(argv[i], "--wrap") == 0) {
+            config.wrap = true;
+            i++;
+        } else if (strcmp(argv[i], "--unwrap") == 0) {
+            config.wrap = false;
+            i++;
+        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires an argument\n", argv[i]);
                 print_usage(argv[0]);
                 return 1;
+            }
+            config.device_path = argv[i + 1];
+            i += 2;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--") == 0) {
+            // Explicit separator - skip it and treat rest as command
+            i++;
+            break;
+        } else {
+            // First non-option argument - treat this and everything after as command
+            break;
         }
     }
 
     // Remaining arguments are subprocess command
-    if (optind < argc && !config.device_path) {
-        config.subprocess_args = &argv[optind];
-        config.subprocess_argc = argc - optind;
+    if (i < argc && !config.device_path) {
+        config.subprocess_args = &argv[i];
+        config.subprocess_argc = argc - i;
     }
 
     if (!config.device_path && !config.subprocess_args) {

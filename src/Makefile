@@ -1,4 +1,3 @@
-CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
 #CFLAGS += -DNDEBUG
 
