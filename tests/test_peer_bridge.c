@@ -52,6 +52,29 @@ typedef enum {
     MODE_LOOPBACK
 } test_mode_t;
 
+// Error injection types
+typedef enum {
+    ERROR_TYPE_INSERT,
+    ERROR_TYPE_MODIFY,
+    ERROR_TYPE_DELETE
+} error_type_t;
+
+// Error injection specification
+typedef struct {
+    error_type_t type;
+    size_t position;        // Byte position where error should be injected
+    uint8_t value;          // For MODIFY: new byte value, for INSERT: byte to insert
+    int direction;          // 0 = forward, 1 = backward
+} error_spec_t;
+
+#define MAX_ERROR_SPECS 16
+
+// Global error injection configuration
+typedef struct {
+    error_spec_t specs[MAX_ERROR_SPECS];
+    size_t count;
+} error_config_t;
+
 // Global flag for signal handling
 volatile sig_atomic_t running = 1;
 
@@ -155,7 +178,7 @@ int run_loopback(void) {
 // ERROR INJECTOR MODE
 // ============================================================================
 
-int run_error_injector(void) {
+int run_error_injector(const error_config_t *error_config) {
     // The error injector needs to be bidirectional, so it spawns the next
     // stage in the chain and forwards data both ways
 
@@ -183,6 +206,13 @@ int run_error_injector(void) {
     // Buffers for bidirectional forwarding
     uint8_t buf_forward[MAX_FRAME_SIZE];   // stdin -> next process
     uint8_t buf_backward[MAX_FRAME_SIZE];  // next process -> stdout
+
+    // Byte counters for error injection
+    size_t forward_byte_count = 0;
+    size_t backward_byte_count = 0;
+
+    // Track which errors have been applied
+    int errors_applied[MAX_ERROR_SPECS] = {0};
 
     // Setup poll for bidirectional communication
     struct pollfd fds[2];
@@ -214,10 +244,63 @@ int run_error_injector(void) {
                 // EOF on stdin
                 break;
             } else {
-                // Pass through without modification (no error injection yet)
-                if (write_all(next_stdin_fd, buf_forward, n) < 0) {
-                    perror("write to next stage");
-                    break;
+                // Process buffer with error injection
+                uint8_t output_buf[MAX_FRAME_SIZE * 2];  // Allow for insertions
+                size_t output_len = 0;
+
+                for (ssize_t i = 0; i < n; i++) {
+                    size_t current_pos = forward_byte_count;
+                    forward_byte_count++;
+
+                    // Check for error injection at this position
+                    int error_injected = 0;
+                    for (size_t e = 0; e < error_config->count; e++) {
+                        if (errors_applied[e]) continue;
+                        if (error_config->specs[e].direction != 0) continue;  // Not forward
+
+                        if (error_config->specs[e].position == current_pos) {
+                            errors_applied[e] = 1;
+                            fprintf(stderr, "Error injector (forward): ");
+
+                            switch (error_config->specs[e].type) {
+                            case ERROR_TYPE_INSERT:
+                                fprintf(stderr, "INSERT byte 0x%02x at position %zu\n",
+                                        error_config->specs[e].value, current_pos);
+                                // Insert the specified byte before the current byte
+                                output_buf[output_len++] = error_config->specs[e].value;
+                                output_buf[output_len++] = buf_forward[i];
+                                error_injected = 1;
+                                break;
+
+                            case ERROR_TYPE_MODIFY:
+                                fprintf(stderr, "MODIFY byte at position %zu from 0x%02x to 0x%02x\n",
+                                        current_pos, buf_forward[i], error_config->specs[e].value);
+                                output_buf[output_len++] = error_config->specs[e].value;
+                                error_injected = 1;
+                                break;
+
+                            case ERROR_TYPE_DELETE:
+                                fprintf(stderr, "DELETE byte 0x%02x at position %zu\n",
+                                        buf_forward[i], current_pos);
+                                // Don't copy this byte
+                                error_injected = 1;
+                                break;
+                            }
+                            break;  // Only apply one error per byte
+                        }
+                    }
+
+                    // If no error was injected, copy byte normally
+                    if (!error_injected) {
+                        output_buf[output_len++] = buf_forward[i];
+                    }
+                }
+
+                if (output_len > 0) {
+                    if (write_all(next_stdin_fd, output_buf, output_len) < 0) {
+                        perror("write to next stage");
+                        break;
+                    }
                 }
             }
         }
@@ -234,10 +317,61 @@ int run_error_injector(void) {
                 // EOF from next stage
                 break;
             } else {
-                // Pass through without modification (no error injection yet)
-                if (write_all(STDOUT_FILENO, buf_backward, n) < 0) {
-                    perror("write stdout");
-                    break;
+                // Process buffer with error injection
+                uint8_t output_buf[MAX_FRAME_SIZE * 2];  // Allow for insertions
+                size_t output_len = 0;
+
+                for (ssize_t i = 0; i < n; i++) {
+                    size_t current_pos = backward_byte_count;
+                    backward_byte_count++;
+
+                    // Check for error injection at this position
+                    int error_injected = 0;
+                    for (size_t e = 0; e < error_config->count; e++) {
+                        if (errors_applied[e]) continue;
+                        if (error_config->specs[e].direction != 1) continue;  // Not backward
+
+                        if (error_config->specs[e].position == current_pos) {
+                            errors_applied[e] = 1;
+                            fprintf(stderr, "Error injector (backward): ");
+
+                            switch (error_config->specs[e].type) {
+                            case ERROR_TYPE_INSERT:
+                                fprintf(stderr, "INSERT byte 0x%02x at position %zu\n",
+                                        error_config->specs[e].value, current_pos);
+                                output_buf[output_len++] = error_config->specs[e].value;
+                                output_buf[output_len++] = buf_backward[i];
+                                error_injected = 1;
+                                break;
+
+                            case ERROR_TYPE_MODIFY:
+                                fprintf(stderr, "MODIFY byte at position %zu from 0x%02x to 0x%02x\n",
+                                        current_pos, buf_backward[i], error_config->specs[e].value);
+                                output_buf[output_len++] = error_config->specs[e].value;
+                                error_injected = 1;
+                                break;
+
+                            case ERROR_TYPE_DELETE:
+                                fprintf(stderr, "DELETE byte 0x%02x at position %zu\n",
+                                        buf_backward[i], current_pos);
+                                error_injected = 1;
+                                break;
+                            }
+                            break;  // Only apply one error per byte
+                        }
+                    }
+
+                    // If no error was injected, copy byte normally
+                    if (!error_injected) {
+                        output_buf[output_len++] = buf_backward[i];
+                    }
+                }
+
+                if (output_len > 0) {
+                    if (write_all(STDOUT_FILENO, output_buf, output_len) < 0) {
+                        perror("write stdout");
+                        break;
+                    }
                 }
             }
         }
@@ -320,7 +454,7 @@ uint64_t get_time_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int run_driver_test(size_t total_size, size_t chunk_size) {
+int run_driver_test(size_t total_size, size_t chunk_size, const error_config_t *error_config) {
     int ret = 0;
     pid_t bridge_pid = -1;
     int bridge_stdin_fd = -1;
@@ -342,13 +476,42 @@ int run_driver_test(size_t total_size, size_t chunk_size) {
     // 8. First peer_bridge unwraps frames and sends raw data back to driver via stdio
     // 9. Driver verifies received data matches sent data
 
-    // Spawn peer_bridge with error-injector as its subprocess
-    // The error injector will spawn the rest of the chain itself
-    char *bridge_args[] = {
-        "../src/peer_bridge", "--wrap", "--",
-        "./test_peer_bridge", "--mode", "error-injector",
-        NULL
-    };
+    // Build command line arguments for error injector
+    char *bridge_args[64];  // Increase size to accommodate error injection args
+    int arg_idx = 0;
+    bridge_args[arg_idx++] = "../src/peer_bridge";
+    bridge_args[arg_idx++] = "--wrap";
+    bridge_args[arg_idx++] = "--";
+    bridge_args[arg_idx++] = "./test_peer_bridge";
+    bridge_args[arg_idx++] = "--mode";
+    bridge_args[arg_idx++] = "error-injector";
+
+    // Add error injection parameters
+    char inject_args[MAX_ERROR_SPECS][64];
+    for (size_t i = 0; i < error_config->count && i < MAX_ERROR_SPECS; i++) {
+        const error_spec_t *spec = &error_config->specs[i];
+        switch (spec->type) {
+        case ERROR_TYPE_INSERT:
+            bridge_args[arg_idx++] = "--inject-insert";
+            snprintf(inject_args[i], sizeof(inject_args[i]), "%zu:%u:%d",
+                     spec->position, spec->value, spec->direction);
+            bridge_args[arg_idx++] = inject_args[i];
+            break;
+        case ERROR_TYPE_MODIFY:
+            bridge_args[arg_idx++] = "--inject-modify";
+            snprintf(inject_args[i], sizeof(inject_args[i]), "%zu:%u:%d",
+                     spec->position, spec->value, spec->direction);
+            bridge_args[arg_idx++] = inject_args[i];
+            break;
+        case ERROR_TYPE_DELETE:
+            bridge_args[arg_idx++] = "--inject-delete";
+            snprintf(inject_args[i], sizeof(inject_args[i]), "%zu:%d",
+                     spec->position, spec->direction);
+            bridge_args[arg_idx++] = inject_args[i];
+            break;
+        }
+    }
+    bridge_args[arg_idx] = NULL;
 
     bridge_pid = spawn_process(bridge_args, &bridge_stdin_fd, &bridge_stdout_fd);
     if (bridge_pid < 0) {
@@ -545,17 +708,29 @@ void print_usage(const char *progname) {
     fprintf(stderr, "  --mode MODE          Test mode (default: driver)\n");
     fprintf(stderr, "  --total-size SIZE    Total bytes to send (default: %d)\n", DEFAULT_TOTAL_SIZE);
     fprintf(stderr, "  --chunk-size SIZE    Bytes per write_all call (default: %d)\n", DEFAULT_CHUNK_SIZE);
-    fprintf(stderr, "  -h, --help           Show this help message\n\n");
+    fprintf(stderr, "\nError injection (error-injector mode only):\n");
+    fprintf(stderr, "  --inject-insert POS:VAL:DIR   Insert byte VAL at position POS (DIR: 0=fwd, 1=back)\n");
+    fprintf(stderr, "  --inject-modify POS:VAL:DIR   Modify byte at POS to VAL (DIR: 0=fwd, 1=back)\n");
+    fprintf(stderr, "  --inject-delete POS:DIR       Delete byte at POS (DIR: 0=fwd, 1=back)\n");
+    fprintf(stderr, "\n  -h, --help           Show this help message\n\n");
     fprintf(stderr, "Modes:\n");
     fprintf(stderr, "  driver          - Run full test (default)\n");
-    fprintf(stderr, "  error-injector  - Pass through framed data\n");
-    fprintf(stderr, "  loopback        - Echo raw data back\n");
+    fprintf(stderr, "  error-injector  - Pass through framed data (with optional error injection)\n");
+    fprintf(stderr, "  loopback        - Echo raw data back\n\n");
+    fprintf(stderr, "Examples:\n");
+    fprintf(stderr, "  # Inject a byte 0xFF at position 10 in forward direction\n");
+    fprintf(stderr, "  %s --mode error-injector --inject-insert 10:255:0\n\n", progname);
+    fprintf(stderr, "  # Modify byte at position 50 to 0xAB in backward direction\n");
+    fprintf(stderr, "  %s --mode error-injector --inject-modify 50:171:1\n\n", progname);
+    fprintf(stderr, "  # Delete byte at position 100 in forward direction\n");
+    fprintf(stderr, "  %s --mode error-injector --inject-delete 100:0\n", progname);
 }
 
 int main(int argc, char *argv[]) {
     test_mode_t mode = MODE_DRIVER;
     size_t total_size = DEFAULT_TOTAL_SIZE;
     size_t chunk_size = DEFAULT_CHUNK_SIZE;
+    error_config_t error_config = {0};
 
     // Parse arguments
     for (int i = 1; i < argc; i++) {
@@ -605,6 +780,69 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             chunk_size = (size_t)val;
+        } else if (strcmp(argv[i], "--inject-insert") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --inject-insert requires an argument\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            i++;
+            if (error_config.count >= MAX_ERROR_SPECS) {
+                fprintf(stderr, "Error: Too many error specs (max %d)\n", MAX_ERROR_SPECS);
+                return 1;
+            }
+            unsigned long pos, val, dir;
+            if (sscanf(argv[i], "%lu:%lu:%lu", &pos, &val, &dir) != 3) {
+                fprintf(stderr, "Error: Invalid format for --inject-insert (expected POS:VAL:DIR)\n");
+                return 1;
+            }
+            error_config.specs[error_config.count].type = ERROR_TYPE_INSERT;
+            error_config.specs[error_config.count].position = (size_t)pos;
+            error_config.specs[error_config.count].value = (uint8_t)val;
+            error_config.specs[error_config.count].direction = (int)dir;
+            error_config.count++;
+        } else if (strcmp(argv[i], "--inject-modify") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --inject-modify requires an argument\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            i++;
+            if (error_config.count >= MAX_ERROR_SPECS) {
+                fprintf(stderr, "Error: Too many error specs (max %d)\n", MAX_ERROR_SPECS);
+                return 1;
+            }
+            unsigned long pos, val, dir;
+            if (sscanf(argv[i], "%lu:%lu:%lu", &pos, &val, &dir) != 3) {
+                fprintf(stderr, "Error: Invalid format for --inject-modify (expected POS:VAL:DIR)\n");
+                return 1;
+            }
+            error_config.specs[error_config.count].type = ERROR_TYPE_MODIFY;
+            error_config.specs[error_config.count].position = (size_t)pos;
+            error_config.specs[error_config.count].value = (uint8_t)val;
+            error_config.specs[error_config.count].direction = (int)dir;
+            error_config.count++;
+        } else if (strcmp(argv[i], "--inject-delete") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --inject-delete requires an argument\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            i++;
+            if (error_config.count >= MAX_ERROR_SPECS) {
+                fprintf(stderr, "Error: Too many error specs (max %d)\n", MAX_ERROR_SPECS);
+                return 1;
+            }
+            unsigned long pos, dir;
+            if (sscanf(argv[i], "%lu:%lu", &pos, &dir) != 2) {
+                fprintf(stderr, "Error: Invalid format for --inject-delete (expected POS:DIR)\n");
+                return 1;
+            }
+            error_config.specs[error_config.count].type = ERROR_TYPE_DELETE;
+            error_config.specs[error_config.count].position = (size_t)pos;
+            error_config.specs[error_config.count].value = 0;
+            error_config.specs[error_config.count].direction = (int)dir;
+            error_config.count++;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -626,11 +864,39 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Running in DRIVER mode\n");
             fprintf(stderr, "Configuration: total_size=%zu, chunk_size=%zu\n",
                     total_size, chunk_size);
-            result = run_driver_test(total_size, chunk_size);
+            if (error_config.count > 0) {
+                fprintf(stderr, "Error injection will be applied by error-injector subprocess:\n");
+                for (size_t i = 0; i < error_config.count; i++) {
+                    const char *type_str = error_config.specs[i].type == ERROR_TYPE_INSERT ? "INSERT" :
+                                          error_config.specs[i].type == ERROR_TYPE_MODIFY ? "MODIFY" : "DELETE";
+                    const char *dir_str = error_config.specs[i].direction == 0 ? "forward" : "backward";
+                    fprintf(stderr, "  %zu: %s at position %zu (%s)", i+1, type_str,
+                            error_config.specs[i].position, dir_str);
+                    if (error_config.specs[i].type != ERROR_TYPE_DELETE) {
+                        fprintf(stderr, ", value=0x%02x", error_config.specs[i].value);
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            result = run_driver_test(total_size, chunk_size, &error_config);
             break;
         case MODE_ERROR_INJECTOR:
             fprintf(stderr, "Running in ERROR-INJECTOR mode\n");
-            result = run_error_injector();
+            if (error_config.count > 0) {
+                fprintf(stderr, "Error injection enabled with %zu error(s):\n", error_config.count);
+                for (size_t i = 0; i < error_config.count; i++) {
+                    const char *type_str = error_config.specs[i].type == ERROR_TYPE_INSERT ? "INSERT" :
+                                          error_config.specs[i].type == ERROR_TYPE_MODIFY ? "MODIFY" : "DELETE";
+                    const char *dir_str = error_config.specs[i].direction == 0 ? "forward" : "backward";
+                    fprintf(stderr, "  %zu: %s at position %zu (%s)", i+1, type_str,
+                            error_config.specs[i].position, dir_str);
+                    if (error_config.specs[i].type != ERROR_TYPE_DELETE) {
+                        fprintf(stderr, ", value=0x%02x", error_config.specs[i].value);
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            result = run_error_injector(&error_config);
             break;
         case MODE_LOOPBACK:
             fprintf(stderr, "Running in LOOPBACK mode\n");
