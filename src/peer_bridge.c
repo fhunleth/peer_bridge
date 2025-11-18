@@ -19,6 +19,7 @@
 #include <termios.h>
 #include <signal.h>
 #include <stdint.h>
+#include "comm.h"
 
 #define MAX_FRAME_SIZE 1024
 #define HEADER_SIZE 3  // 2 bytes length + 1 byte checksum
@@ -42,6 +43,8 @@ typedef struct {
     char *device_path;
     char **subprocess_args;
     int subprocess_argc;
+    log_dest_t log_dest;
+    char *log_file;
 } bridge_config_t;
 
 // Global flag for signal handling
@@ -94,7 +97,7 @@ ssize_t read_all(int fd, uint8_t *buf, size_t count) {
 // Write a frame: [length][checksum][payload]
 int write_frame(int fd, const uint8_t *data, size_t len) {
     if (len > MAX_PAYLOAD_SIZE) {
-        fprintf(stderr, "Error: Payload too large (%zu > %d)\n", len, MAX_PAYLOAD_SIZE);
+        comm_log("Error: Payload too large (%zu > %d)\n", len, MAX_PAYLOAD_SIZE);
         return -1;
     }
 
@@ -151,7 +154,7 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
         uint16_t frame_len = ((uint16_t)fb->buf[0] << 8) | fb->buf[1];
 
         if (frame_len == 0 || frame_len > MAX_FRAME_SIZE - 2) {
-            fprintf(stderr, "Error: Invalid frame length: %u\n", frame_len);
+            comm_log("Error: Invalid frame length: %u\n", frame_len);
             return -1;
         }
 
@@ -165,7 +168,7 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
         size_t payload_len = fb->frame_len - 1;  // frame_len includes checksum
 
         if (payload_len > out_size) {
-            fprintf(stderr, "Error: Frame payload too large for buffer\n");
+            comm_log("Error: Frame payload too large for buffer\n");
             return -1;
         }
 
@@ -175,7 +178,7 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
         // Verify checksum
         uint8_t actual_checksum = calculate_checksum(out_buf, payload_len);
         if (actual_checksum != expected_checksum) {
-            fprintf(stderr, "Error: Checksum mismatch (expected 0x%02x, got 0x%02x)\n",
+            comm_log("Error: Checksum mismatch (expected 0x%02x, got 0x%02x)\n",
                     expected_checksum, actual_checksum);
             return -1;
         }
@@ -349,7 +352,7 @@ int run_bridge(bridge_config_t *config) {
                     break;
                 } else {
                     if (write_frame(device_write_fd, buf, n) < 0) {
-                        fprintf(stderr, "Error writing frame to device\n");
+                        comm_log("Error writing frame to device\n");
                         break;
                     }
                 }
@@ -371,7 +374,7 @@ int run_bridge(bridge_config_t *config) {
                     break;
                 } else {
                     if (write_frame(STDOUT_FILENO, buf, n) < 0) {
-                        fprintf(stderr, "Error writing frame to stdout\n");
+                        comm_log("Error writing frame to stdout\n");
                         break;
                     }
                 }
@@ -420,11 +423,18 @@ void print_usage(const char *progname) {
     fprintf(stderr, "             wrap-device  - Wrap device/subprocess, stdin/stdout is raw (default)\n");
     fprintf(stderr, "             wrap-stdio   - Wrap stdin/stdout, device/subprocess is raw\n");
     fprintf(stderr, "  -d DEVICE  Use TTY device instead of subprocess\n");
+    fprintf(stderr, "  -l DEST    Logging destination:\n");
+    fprintf(stderr, "             off          - No logging (default)\n");
+    fprintf(stderr, "             stderr       - Log to stderr\n");
+    fprintf(stderr, "             file         - Log to file (use with -L)\n");
+    fprintf(stderr, "  -L FILE    Log file path (only used with -l file)\n");
     fprintf(stderr, "  -h         Show this help message\n\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  %s -d /dev/ttyUSB0\n", progname);
     fprintf(stderr, "  %s cat\n", progname);
     fprintf(stderr, "  %s -m wrap-stdio python3 script.py\n", progname);
+    fprintf(stderr, "  %s -l stderr cat\n", progname);
+    fprintf(stderr, "  %s -l file -L /tmp/bridge.log cat\n", progname);
 }
 
 int main(int argc, char *argv[]) {
@@ -432,12 +442,14 @@ int main(int argc, char *argv[]) {
         .mode = MODE_WRAP_DEVICE,  // Default: raw on stdio, frames on device
         .device_path = NULL,
         .subprocess_args = NULL,
-        .subprocess_argc = 0
+        .subprocess_argc = 0,
+        .log_dest = LOG_DEST_OFF,  // Default: no logging
+        .log_file = NULL
     };
 
     // Parse options
     int opt;
-    while ((opt = getopt(argc, argv, "m:d:h")) != -1) {
+    while ((opt = getopt(argc, argv, "m:d:l:L:h")) != -1) {
         switch (opt) {
             case 'm':
                 if (strcmp(optarg, "wrap-stdio") == 0) {
@@ -452,6 +464,22 @@ int main(int argc, char *argv[]) {
                 break;
             case 'd':
                 config.device_path = optarg;
+                break;
+            case 'l':
+                if (strcmp(optarg, "off") == 0) {
+                    config.log_dest = LOG_DEST_OFF;
+                } else if (strcmp(optarg, "stderr") == 0) {
+                    config.log_dest = LOG_DEST_STDERR;
+                } else if (strcmp(optarg, "file") == 0) {
+                    config.log_dest = LOG_DEST_FILE;
+                } else {
+                    fprintf(stderr, "Error: Invalid log destination '%s'\n", optarg);
+                    print_usage(argv[0]);
+                    return 1;
+                }
+                break;
+            case 'L':
+                config.log_file = optarg;
                 break;
             case 'h':
                 print_usage(argv[0]);
@@ -480,6 +508,19 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    // Validate logging configuration
+    if (config.log_dest == LOG_DEST_FILE && !config.log_file) {
+        fprintf(stderr, "Error: Log file path required when using -l file\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    // Initialize logging
+    if (comm_init(config.log_dest, config.log_file) < 0) {
+        fprintf(stderr, "Error: Failed to initialize logging\n");
+        return 1;
+    }
+
     // Set up signal handlers
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
@@ -489,6 +530,9 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
 
     int result = run_bridge(&config);
+
+    // Cleanup logging
+    comm_close();
 
     return result == 0 ? 0 : 1;
 }

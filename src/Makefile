@@ -8,15 +8,15 @@ ifeq ($(UNAME_S),Darwin)
 endif
 
 TARGETS = peer_bridge
-SOURCES = peer_bridge.c
+SOURCES = peer_bridge.c comm.c
 OBJECTS = $(SOURCES:.c=.o)
 
 .PHONY: all clean check
 
 all: $(TARGETS)
 
-peer_bridge: peer_bridge.o
-	$(CC) $(CFLAGS) -o $@ $<
+peer_bridge: peer_bridge.o comm.o
+	$(CC) $(CFLAGS) -o $@ $^
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
