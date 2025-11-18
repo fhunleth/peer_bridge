@@ -24,18 +24,6 @@
 
 #include "comm.h"
 
-#define MAX_FRAME_SIZE 1024
-#define HEADER_SIZE 3  // 2 bytes length + 1 byte checksum
-#define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)  // Max payload size
-
-// Frame buffer for buffering partial frames
-typedef struct {
-    uint8_t buf[MAX_FRAME_SIZE];
-    size_t pos;           // Current position in buffer
-    size_t frame_len;     // Expected frame length (0 if header not read yet)
-    int state;            // 0 = reading header, 1 = reading payload
-} frame_buffer_t;
-
 typedef struct {
     bool wrap;
     char *device_path;
@@ -248,7 +236,7 @@ static int run_bridge(bridge_config_t *config)
     struct comm *comm = comm_alloc(&comm_config);
     comm_connect(comm);
 
-    uint8_t buf[MAX_PAYLOAD_SIZE];
+    uint8_t buf[COMM_MAX_PAYLOAD_SIZE];
 
     // Setup poll structures
     struct pollfd fds[2];
@@ -260,9 +248,9 @@ static int run_bridge(bridge_config_t *config)
         bool wait_for_link_ready;
         int timeout_ms;
         comm_prepare_to_wait(comm, &wait_for_link_ready, &timeout_ms);
+
         fds[1].events = wait_for_link_ready ? POLLIN : 0;
         int ret = poll(fds, 2, timeout_ms);
-
         if (ret < 0) {
             if (errno == EINTR) continue;
             perror("poll");
@@ -275,7 +263,7 @@ static int run_bridge(bridge_config_t *config)
             continue;
         }
 
-        if (fds[1].revents & POLLIN) {
+        if (fds[0].revents & POLLIN) {
             ssize_t n = read(state.raw_side_read_fd, buf, sizeof(buf));
             if (n < 0) {
                 if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -340,7 +328,8 @@ static void print_usage(const char *progname)
     fprintf(stderr, "  -h, --help     Show this help message\n\n");
 }
 
-int main(int argc, char *argv[]) {
+int main(int argc, char *argv[])
+{
     bridge_config_t config = {
         .wrap = true,
         .device_path = NULL,

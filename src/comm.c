@@ -5,13 +5,22 @@
 #include <string.h>
 #include <assert.h>
 
+//#define VERBOSE
+#ifdef VERBOSE
+#include <unistd.h>
+#define DEBUG_LOG(...) \
+    do { \
+            comm->config.log(comm->config.cookie, __VA_ARGS__); \
+    } while (0)
+#else
+#define DEBUG_LOG(...) do { } while (0)
+#endif
+
 #define COMM_MAX_OVERHEAD 10  // Estimated max overhead for framing
 #define COMM_MAX_FRAME_SIZE (COMM_MAX_PAYLOAD_SIZE + COMM_MAX_OVERHEAD)
 #define COMM_CTRL_FRAME_SIZE 6  // Size of control frames (no payload)
 
-/// The value for the first start of frame byte.
 #define MB_FRAME_SOF1 (0x55)
-/// The value for the second start of frame nibble.
 #define MB_FRAME_SOF2 (0x00)
 
 enum link_state {
@@ -27,7 +36,7 @@ enum link_state {
 struct link_data {
     enum link_state state;
     uint64_t next_timeout_ms;
-    uint8_t buffer[COMM_MAX_PAYLOAD_SIZE];
+    uint8_t buffer[COMM_MAX_PAYLOAD_SIZE + 4]; // Payload + 4-byte CRC32
     size_t len;
     size_t payload_len;
     uint8_t seq_num;
@@ -40,13 +49,6 @@ struct in_flight_data {
     uint8_t seq_num;
     uint8_t retries_left;
     uint8_t buf[COMM_MAX_FRAME_SIZE];
-};
-
-struct to_report_data {
-    uint8_t seq_num;
-    uint8_t type;
-    size_t len;
-    uint8_t buf[COMM_MAX_PAYLOAD_SIZE];
 };
 
 enum transport_state {
@@ -71,13 +73,56 @@ enum transport_event {
     TE_TIMEOUT = 0x03
 };
 
+#ifdef VERBOSE
+static const char *link_state_to_string(enum link_state state)
+{
+    switch (state) {
+    case LINK_STATE_SOF1: return "SOF1";
+    case LINK_STATE_SOF2: return "SOF2";
+    case LINK_STATE_TYPE_SEQ: return "TYPE_SEQ";
+    case LINK_STATE_LENGTH: return "LENGTH";
+    case LINK_STATE_CRC1: return "CRC1";
+    case LINK_STATE_CRC2: return "CRC2";
+    case LINK_STATE_PAYLOAD: return "PAYLOAD";
+    default: return "UNKNOWN";
+    }
+}
+static const char *transport_state_to_string(enum transport_state state)
+{
+    switch (state) {
+    case TS_CONNECTING: return "CONNECTING";
+    case TS_CONFIRMING: return "CONFIRMING";
+    case TS_IDLE: return "IDLE";
+    case TS_WAITING_FOR_ACK: return "WAITING_FOR_ACK";
+    case TS_CLOSING: return "CLOSING";
+    case TS_CLOSED: return "CLOSED";
+    default: return "UNKNOWN";
+    }
+}
+static const char *transport_event_to_string(enum transport_event event)
+{
+    switch (event) {
+    case TE_RECEIVED_CONNECT: return "RECEIVED_CONNECT";
+    case TE_RECEIVED_CONNECT_ACK: return "RECEIVED_CONNECT_ACK";
+    case TE_RECEIVED_CONFIRM: return "RECEIVED_CONFIRM";
+    case TE_RECEIVED_DISCONNECT: return "RECEIVED_DISCONNECT";
+    case TE_RECEIVED_DISCONNECT_ACK: return "RECEIVED_DISCONNECT_ACK";
+    case TE_RECEIVED_DATA_ACK: return "RECEIVED_DATA_ACK";
+    case TE_RECEIVED_DATA: return "RECEIVED_DATA";
+    case TE_CONNECT: return "CONNECT";
+    case TE_DISCONNECT: return "DISCONNECT";
+    case TE_TIMEOUT: return "TIMEOUT";
+    default: return "UNKNOWN";
+    }
+}
+#endif
+
 struct transport_data {
     enum transport_state state;
     uint8_t next_rx_id;
     uint8_t next_tx_id;
     uint64_t next_timeout_ms;
     struct in_flight_data to_send;
-    struct to_report_data received;
 };
 
 struct comm {
@@ -178,6 +223,10 @@ static void send_data_ack(struct comm *comm, uint8_t seq_num)
 
 static void handle_transport_event(struct comm *comm, enum transport_event event)
 {
+    DEBUG_LOG("%d: Transport event: state=%s, event=%s\n",
+              getpid(),
+              transport_state_to_string(comm->transport.state),
+              transport_event_to_string(event));
     uint64_t now = get_time_ms(comm);
     switch (comm->transport.state | event) {
     case TS_CONNECTING | TE_TIMEOUT:
@@ -211,6 +260,13 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         comm->transport.next_timeout_ms = now + comm->config.keepalive_interval_ms;
         comm->transport.state = TS_IDLE;
         break;
+    case TS_CONFIRMING | TE_RECEIVED_CONNECT_ACK:
+        send_control_frame(comm, FRAME_TYPE_CTL_CONFIRM);
+        comm->transport.next_tx_id = 0;
+        comm->transport.next_rx_id = 0;
+        comm->transport.next_timeout_ms = now + comm->config.keepalive_interval_ms;
+        comm->transport.state = TS_IDLE;
+        break;
     case TS_CONFIRMING | TE_TIMEOUT:
         send_control_frame(comm, FRAME_TYPE_CTL_CONNECT_ACK);
         comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
@@ -225,15 +281,14 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CONFIRMING | TE_RECEIVED_DATA_ACK: break;
 
     case TS_IDLE | TE_RECEIVED_DATA:
-        if (comm->transport.received.seq_num == comm->transport.next_rx_id) {
+        if (comm->link.seq_num == comm->transport.next_rx_id) {
             comm->transport.next_rx_id = (comm->transport.next_rx_id + 1) & 0x0F;
             comm->config.on_link_data(comm->config.cookie,
-                                      comm->transport.received.type,
-                                      comm->transport.received.buf,
-                                      comm->transport.received.len);
-        } else {
-            send_data_ack(comm, comm->transport.received.seq_num);
+                                      comm->link.type,
+                                      comm->link.buffer,
+                                      comm->link.payload_len);
         }
+        send_data_ack(comm, comm->link.seq_num);
         break;
     case TS_IDLE | TE_TIMEOUT:
         comm_send_data(comm, FRAME_TYPE_DATA_0, NULL, 0);
@@ -243,19 +298,23 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         comm->transport.state = TS_CLOSING;
         comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
         break;
+    case TS_IDLE | TE_RECEIVED_CONNECT_ACK:
+        // CONFIRM message was dropped
+        send_control_frame(comm, FRAME_TYPE_CTL_CONFIRM);
+        break;
     case TS_IDLE | TE_CONNECT: break;
     case TS_IDLE | TE_RECEIVED_DATA_ACK: break;
+    case TS_IDLE | TE_RECEIVED_CONFIRM: break;
 
     case TS_WAITING_FOR_ACK | TE_RECEIVED_DATA:
-        if (comm->transport.received.seq_num == comm->transport.next_rx_id) {
+        if (comm->link.seq_num == comm->transport.next_rx_id) {
             comm->transport.next_rx_id = (comm->transport.next_rx_id + 1) & 0x0F;
             comm->config.on_link_data(comm->config.cookie,
-                                      comm->transport.received.type,
-                                      comm->transport.received.buf,
-                                      comm->transport.received.len);
-        } else {
-            send_data_ack(comm, comm->transport.received.seq_num);
+                                      comm->link.type,
+                                      comm->link.buffer,
+                                      comm->link.payload_len);
         }
+        send_data_ack(comm, comm->link.seq_num);
         break;
     case TS_WAITING_FOR_ACK | TE_RECEIVED_DATA_ACK:
         comm->transport.state = TS_IDLE;
@@ -280,6 +339,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
         break;
     case TS_WAITING_FOR_ACK | TE_CONNECT: break;
+    case TS_WAITING_FOR_ACK | TE_RECEIVED_CONFIRM: break;
 
     case TS_CLOSING | TE_RECEIVED_DISCONNECT:
         send_control_frame(comm, FRAME_TYPE_CTL_DISCONNECT_ACK);
@@ -308,7 +368,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CLOSED | TE_RECEIVED_DATA_ACK: break;
 
     default:
-        comm->config.log(comm, "Unhandled transport event: state %d, event %d\n", comm->transport.state, event);
+        comm->config.log(comm, "Unhandled transport event: state 0x%02x, event %d\n", comm->transport.state, event);
         break;
     }
 }
@@ -350,10 +410,10 @@ static inline uint64_t min_uint64(uint64_t a, uint64_t b)
 
 static int safe_delta(uint16_t a, uint16_t b)
 {
-    if (a >= b)
+    if (a < b)
         return 0;
 
-    uint64_t diff = b - a;
+    uint64_t diff = a - b;
     if (diff > INT32_MAX)
         return -1;
     else
@@ -433,10 +493,6 @@ static void dispatch_transport_event(struct comm *comm)
         break;
     case FRAME_TYPE_DATA_0:
     case FRAME_TYPE_DATA_1:
-        memcpy(comm->transport.received.buf, comm->link.buffer + 4, comm->link.payload_len);
-        comm->transport.received.len = comm->link.payload_len;
-        comm->transport.received.seq_num = comm->link.seq_num;
-        comm->transport.received.type = comm->link.type;
         handle_transport_event(comm, TE_RECEIVED_DATA);
         break;
     default:
@@ -452,6 +508,7 @@ static void reset_link_state(struct comm *comm)
 
 static void handle_byte(struct comm *comm, const uint8_t data)
 {
+   // DEBUG_LOG("%d: Handle byte: 0x%02x, link state: %s\n", getpid(), data, link_state_to_string(comm->link.state));
     switch (comm->link.state) {
     case LINK_STATE_SOF1:
         if (data == MB_FRAME_SOF1) {
@@ -524,23 +581,24 @@ static void handle_byte(struct comm *comm, const uint8_t data)
     case LINK_STATE_PAYLOAD:
         comm->link.buffer[comm->link.len] = data;
         comm->link.len++;
-        if (comm->link.len == comm->link.payload_len + 4) {
-            uint32_t received_crc = (comm->link.buffer[comm->link.len - 4] << 24) |
-                                    (comm->link.buffer[comm->link.len - 3] << 16) |
-                                    (comm->link.buffer[comm->link.len - 2] << 8) |
-                                    (comm->link.buffer[comm->link.len - 1]);
-            uint32_t computed_crc = crc32(comm->link.buffer + 4, comm->link.payload_len);
+        if (comm->link.len >= comm->link.payload_len + 4) {
+            uint32_t received_crc = (comm->link.buffer[comm->link.payload_len] << 24) |
+                                    (comm->link.buffer[comm->link.payload_len + 1] << 16) |
+                                    (comm->link.buffer[comm->link.payload_len + 2] << 8) |
+                                    (comm->link.buffer[comm->link.payload_len + 3]);
+            uint32_t computed_crc = crc32(comm->link.buffer, comm->link.payload_len);
             if (received_crc == computed_crc) {
                 dispatch_transport_event(comm);
                 reset_link_state(comm);
             } else {
-                comm->config.log(comm, "Error: Payload CRC mismatch\n");
+                comm->config.log(comm, "Error: Payload CRC mismatch. Got 0x%08x, expected 0x%08x\n",
+                                 received_crc, computed_crc);
 
                 // Reprocess the entire payload in case it contains SOF bytes
                 // TODO: It seems like we could skip processing some bytes since how many bytes
                 //       could be dropped from a valid data frame header?
-                reset_link_state(comm);
                 size_t prev_len = comm->link.len;
+                reset_link_state(comm);
                 for (size_t i = 0; i < prev_len; i++)
                     handle_byte(comm, comm->link.buffer[i]);
             }

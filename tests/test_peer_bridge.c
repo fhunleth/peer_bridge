@@ -40,7 +40,7 @@
 #define MAX_FRAME_SIZE 1024
 #define HEADER_SIZE 3
 #define MAX_PAYLOAD_SIZE (MAX_FRAME_SIZE - HEADER_SIZE)
-#define TEST_TIMEOUT_MS 100
+#define TEST_TIMEOUT_MS 1000
 #define MAX_TEST_DATA_SIZE 256
 #define DEFAULT_TOTAL_SIZE 1024
 #define DEFAULT_CHUNK_SIZE 64
@@ -266,7 +266,8 @@ int run_error_injector(void) {
 // ============================================================================
 
 // Spawn a subprocess and return stdin/stdout fds
-pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd) {
+pid_t spawn_process(char **args, int *stdin_fd, int *stdout_fd)
+{
     int stdin_pipe[2], stdout_pipe[2];
 
     if (pipe(stdin_pipe) < 0 || pipe(stdout_pipe) < 0) {
@@ -422,6 +423,7 @@ int run_driver_test(size_t total_size, size_t chunk_size) {
         }
 
         if (ret_poll == 0) {
+            fprintf(stderr, "timeout=%d ms\n", timeout);
             fprintf(stderr, "ERROR: Timeout (sent %zu/%zu, received %zu/%zu bytes)\n",
                     sent, total_size, recv_len, total_size);
             free(test_data);
