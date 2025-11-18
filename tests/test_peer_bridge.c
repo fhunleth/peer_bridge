@@ -6,13 +6,13 @@
  * verify that data comes back intact.
  *
  * Architecture:
- *   Driver <-> peer_bridge (wrap) <-> error-injector <-> peer_bridge (unwrap) <-> loopback
+ *   Driver <-> peer_bridge (raw-to-link) <-> error-injector <-> peer_bridge (link-to-raw) <-> loopback
  *
  * Data flow:
  *   1. Driver writes raw test data
- *   2. First peer_bridge wraps it in frames (wrap-device mode)
+ *   2. First peer_bridge converts it to frames (raw-to-link mode)
  *   3. Error injector forwards frames bidirectionally (can inject errors both ways)
- *   4. Error injector spawns second peer_bridge which unwraps frames to raw data (wrap-stdio mode)
+ *   4. Error injector spawns second peer_bridge which converts frames to raw data (link-to-raw mode)
  *   5. Loopback echoes raw data back
  *   6. Data flows back through the chain bidirectionally
  *   7. Driver verifies received data matches sent data (with 100ms timeout)
@@ -156,9 +156,9 @@ int run_error_injector(void) {
     // The error injector needs to be bidirectional, so it spawns the next
     // stage in the chain and forwards data both ways
 
-    // Spawn the next stage: peer_bridge -m wrap-stdio loopback
+    // Spawn the next stage: peer_bridge -m link-to-raw loopback
     char *next_args[] = {
-        "../src/peer_bridge", "-m", "wrap-stdio",
+        "../src/peer_bridge", "-m", "link-to-raw",
         "./test_peer_bridge", "--mode", "loopback",
         NULL
     };
@@ -322,20 +322,20 @@ int run_driver_test(void) {
     fprintf(stderr, "Setting up test chain...\n");
 
     // Build the chain using peer_bridge subprocess feature:
-    // driver <-> peer_bridge -m wrap-device [error-injector [peer_bridge -m wrap-stdio loopback]]
+    // driver <-> peer_bridge -m raw-to-link [error-injector [peer_bridge -m link-to-raw loopback]]
     //
     // The chain works as follows:
     // 1. Driver writes raw data to peer_bridge
-    // 2. peer_bridge wraps it in frames and sends to error_injector subprocess
+    // 2. peer_bridge converts it to frames and sends to error_injector subprocess
     // 3. error_injector forwards frames bidirectionally (can inject errors in both directions)
-    // 4. error_injector spawns peer_bridge which unwraps frames and sends raw to loopback
+    // 4. error_injector spawns peer_bridge which converts frames to raw and sends to loopback
     // 5. loopback echoes raw data back
     // 6. Data flows back through the chain bidirectionally to driver
 
     // Spawn peer_bridge with error-injector as its subprocess
     // The error injector will spawn the rest of the chain itself
     char *bridge_args[] = {
-        "../src/peer_bridge", "-m", "wrap-device",
+        "../src/peer_bridge", "-m", "raw-to-link",
         "./test_peer_bridge", "--mode", "error-injector",
         NULL
     };
