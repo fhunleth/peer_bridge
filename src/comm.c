@@ -5,8 +5,9 @@
 #include <string.h>
 #include <assert.h>
 
-#define VERBOSE
+//#define VERBOSE
 #ifdef VERBOSE
+#include <ctype.h>
 #include <unistd.h>
 #define DEBUG_LOG(...) \
     do { \
@@ -512,7 +513,7 @@ static void reset_link_state(struct comm *comm)
 
 static void handle_byte(struct comm *comm, const uint8_t data)
 {
-   // DEBUG_LOG("%d: Handle byte: 0x%02x, link state: %s\n", getpid(), data, link_state_to_string(comm->link.state));
+    DEBUG_LOG("%d: Handle byte: 0x%02x (%c), link state: %s\n", getpid(), data, isprint(data) ? data : '?', link_state_to_string(comm->link.state));
     switch (comm->link.state) {
     case LINK_STATE_SOF1:
         if (data == MB_FRAME_SOF1) {
