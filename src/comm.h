@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define COMM_MAX_PAYLOAD_SIZE 1024
+#define COMM_MAX_PAYLOAD_SIZE 254 // Can't be SOF1 (0xff)
 
 enum frame_type {
     FRAME_TYPE_CTL_INVALID = 0x00,
