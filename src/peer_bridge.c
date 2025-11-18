@@ -116,138 +116,6 @@ static uint64_t monotonic_ms(void *cookie)
            (uint64_t) ts.tv_nsec / 1000000;
 }
 
-// Calculate XOR checksum of data
-uint8_t calculate_checksum(const uint8_t *data, size_t len) {
-    uint8_t checksum = 0;
-    for (size_t i = 0; i < len; i++) {
-        checksum ^= data[i];
-    }
-    return checksum;
-}
-
-
-// Read exactly count bytes from fd
-ssize_t read_all(int fd, uint8_t *buf, size_t count) {
-    size_t total_read = 0;
-    while (total_read < count) {
-        ssize_t n = read(fd, buf + total_read, count - total_read);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return total_read;  // EOF
-        total_read += n;
-    }
-    return total_read;
-}
-
-// Write a frame: [length][checksum][payload]
-int write_frame(int fd, const uint8_t *data, size_t len) {
-    if (len > MAX_PAYLOAD_SIZE) {
-        fprintf(stderr, "Error: Payload too large (%zu > %d)\n", len, MAX_PAYLOAD_SIZE);
-        return -1;
-    }
-
-    uint8_t frame[HEADER_SIZE + MAX_PAYLOAD_SIZE];
-    uint16_t frame_len = len + 1;  // payload + checksum
-
-    // Write length (big-endian)
-    frame[0] = (frame_len >> 8) & 0xFF;
-    frame[1] = frame_len & 0xFF;
-
-    // Calculate and write checksum
-    frame[2] = calculate_checksum(data, len);
-
-    // Copy payload
-    memcpy(frame + HEADER_SIZE, data, len);
-
-    // Write entire frame
-    if (write_all(fd, frame, HEADER_SIZE + len) < 0) {
-        return -1;
-    }
-
-    return 0;
-}
-
-// Initialize frame buffer
-void init_frame_buffer(frame_buffer_t *fb) {
-    fb->pos = 0;
-    fb->frame_len = 0;
-    fb->state = 0;
-}
-
-// Try to read and parse a frame from the buffer
-// Returns:
-//   > 0: Complete frame read, returns payload length
-//   0: Need more data
-//   -1: Error or EOF
-ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_size) {
-    // Try to read more data into buffer
-    ssize_t n = read(fd, fb->buf + fb->pos, MAX_FRAME_SIZE - fb->pos);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return 0;  // No data available
-        }
-        return -1;  // Error
-    }
-    if (n == 0) {
-        return -1;  // EOF
-    }
-
-    fb->pos += n;
-
-    // Try to parse header if we haven't yet
-    if (fb->state == 0 && fb->pos >= HEADER_SIZE) {
-        uint16_t frame_len = ((uint16_t)fb->buf[0] << 8) | fb->buf[1];
-
-        if (frame_len == 0 || frame_len > MAX_FRAME_SIZE - 2) {
-            fprintf(stderr, "Error: Invalid frame length: %u\n", frame_len);
-            return -1;
-        }
-
-        fb->frame_len = frame_len;
-        fb->state = 1;  // Now reading payload
-    }
-
-    // Check if we have complete frame
-    if (fb->state == 1 && fb->pos >= HEADER_SIZE + fb->frame_len - 1) {
-        uint8_t expected_checksum = fb->buf[2];
-        size_t payload_len = fb->frame_len - 1;  // frame_len includes checksum
-
-        if (payload_len > out_size) {
-            fprintf(stderr, "Error: Frame payload too large for buffer\n");
-            return -1;
-        }
-
-        // Copy payload
-        memcpy(out_buf, fb->buf + HEADER_SIZE, payload_len);
-
-        // Verify checksum
-        uint8_t actual_checksum = calculate_checksum(out_buf, payload_len);
-        if (actual_checksum != expected_checksum) {
-            fprintf(stderr, "Error: Checksum mismatch (expected 0x%02x, got 0x%02x)\n",
-                    expected_checksum, actual_checksum);
-            return -1;
-        }
-
-        // Frame complete - reset buffer for next frame
-        size_t frame_total_size = HEADER_SIZE + payload_len;
-        if (fb->pos > frame_total_size) {
-            // Have leftover data, move it to beginning
-            memmove(fb->buf, fb->buf + frame_total_size, fb->pos - frame_total_size);
-            fb->pos -= frame_total_size;
-        } else {
-            fb->pos = 0;
-        }
-        fb->frame_len = 0;
-        fb->state = 0;
-
-        return payload_len;
-    }
-
-    return 0;  // Need more data
-}
-
 // Open and configure a TTY device
 int open_tty(const char *path) {
     int fd = open(path, O_RDWR | O_NOCTTY);
@@ -320,7 +188,6 @@ int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
     return pid;
 }
 
-
 int run_bridge(bridge_config_t *config)
 {
     struct bridge_state state;
@@ -380,8 +247,6 @@ int run_bridge(bridge_config_t *config)
     };
     struct comm *comm = comm_alloc(&comm_config);
     comm_connect(comm);
-
-    // Sides
 
     uint8_t buf[MAX_PAYLOAD_SIZE];
 
