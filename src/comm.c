@@ -21,6 +21,7 @@
 #define COMM_MAX_FRAME_SIZE (COMM_MAX_PAYLOAD_SIZE + COMM_MAX_OVERHEAD)
 #define COMM_CTRL_FRAME_SIZE 6  // Size of control frames (no payload)
 
+// TODO: Change SOF1 to 0xff, since that's assumed in link state machine
 #define MB_FRAME_SOF1 (0x55)
 #define MB_FRAME_SOF2 (0x00)
 
@@ -173,9 +174,15 @@ static uint32_t crc32(const uint8_t *data, size_t len)
 static void default_log(void *cookie, const char *fmt, ...)
 {
     (void)cookie;
+
+
     va_list args;
     va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
+    FILE *log_file = fopen("peer_bridge.log", "a");
+    if (log_file) {
+        vfprintf(log_file, fmt, args);
+        fclose(log_file);
+    }
     va_end(args);
 }
 
