@@ -5,7 +5,7 @@
 #include <string.h>
 #include <assert.h>
 
-//#define VERBOSE
+#define VERBOSE
 #ifdef VERBOSE
 #include <unistd.h>
 #define DEBUG_LOG(...) \
@@ -47,7 +47,7 @@ struct link_data {
 struct in_flight_data {
     size_t len;
     uint8_t seq_num;
-    uint8_t retries_left;
+    int8_t retries_left;
     uint8_t buf[COMM_MAX_FRAME_SIZE];
 };
 
@@ -259,6 +259,10 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         comm->transport.next_rx_id = 0;
         comm->transport.next_timeout_ms = now + comm->config.keepalive_interval_ms;
         comm->transport.state = TS_IDLE;
+        break;
+    case TS_CONFIRMING | TE_RECEIVED_CONNECT:
+        send_control_frame(comm, FRAME_TYPE_CTL_CONNECT_ACK);
+        comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
         break;
     case TS_CONFIRMING | TE_RECEIVED_CONNECT_ACK:
         send_control_frame(comm, FRAME_TYPE_CTL_CONFIRM);
