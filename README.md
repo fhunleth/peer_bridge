@@ -29,6 +29,11 @@ peer_bridge [OPTIONS] <device|command...>
   - `wrap-stdio` - stdin/stdout use frames, device/subprocess uses raw data
   - `wrap-device` - stdin/stdout use raw data, device/subprocess uses frames (default)
 - `-d DEVICE` - Use TTY device instead of subprocess
+- `-l DEST` - Logging destination:
+  - `off` - No logging (default)
+  - `stderr` - Log to stderr
+  - `file` - Log to file (use with `-L`)
+- `-L FILE` - Log file path (only used with `-l file`)
 - `-h` - Show help message
 
 ### Examples
@@ -49,6 +54,18 @@ peer_bridge -d /dev/ttyUSB0
 ```bash
 # Read frames from stdin, send raw to subprocess, output frames
 peer_bridge -m wrap-stdio cat
+```
+
+#### Logging
+```bash
+# Enable logging to stderr for debugging
+peer_bridge -l stderr cat
+
+# Log to a file
+peer_bridge -l file -L /tmp/bridge.log cat
+
+# Default: no logging
+peer_bridge cat
 ```
 
 ## Operating Systems
