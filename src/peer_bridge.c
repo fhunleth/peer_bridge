@@ -51,7 +51,7 @@ struct bridge_state {
 };
 
 // Global flag for signal handling
-volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t running = 1;
 
 static void signal_handler(int signo)
 {
@@ -117,7 +117,7 @@ static uint64_t monotonic_ms(void *cookie)
 }
 
 // Open and configure a TTY device
-int open_tty(const char *path) {
+static int open_tty(const char *path) {
     int fd = open(path, O_RDWR | O_NOCTTY);
     if (fd < 0) {
         perror("open tty");
@@ -144,7 +144,7 @@ int open_tty(const char *path) {
 }
 
 // Spawn a subprocess and return stdin/stdout fds
-int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
+static int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
     int stdin_pipe[2], stdout_pipe[2];
 
     if (pipe(stdin_pipe) < 0 || pipe(stdout_pipe) < 0) {
@@ -188,7 +188,7 @@ int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
     return pid;
 }
 
-int run_bridge(bridge_config_t *config)
+static int run_bridge(bridge_config_t *config)
 {
     struct bridge_state state;
     int device_read_fd, device_write_fd;
@@ -330,7 +330,7 @@ int run_bridge(bridge_config_t *config)
     return 0;
 }
 
-void print_usage(const char *progname)
+static void print_usage(const char *progname)
 {
     fprintf(stderr, "Usage: %s [OPTIONS] [command...]\n\n", progname);
     fprintf(stderr, "Options:\n");
