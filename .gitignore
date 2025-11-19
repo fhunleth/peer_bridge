@@ -3,6 +3,7 @@
 /src/peer_bridge
 /tests/test_peer_bridge
 *.dSYM/
+*.log
 
 # Editor files
 *.swp
