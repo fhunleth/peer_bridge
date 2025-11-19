@@ -23,6 +23,22 @@ enum frame_type {
 
 struct comm;
 
+struct comm_stats {
+    int tx_data_frames;
+    int rx_data_frames;
+    int tx_control_frames;
+    int rx_control_frames;
+    int retransmits;
+    int header_crc_errors;
+    int payload_crc_errors;
+    int invalid_type_seq;
+    int invalid_length;
+    int frame_timeouts;
+    int ack_timeouts;
+    int connect_attempts;
+    int disconnects;
+};
+
 struct comm_config {
     int frame_timeout_ms;
     int ack_timeout_ms;
@@ -76,5 +92,8 @@ int comm_connect(struct comm *comm);
 
 // Gracefully disconnect from the peer.
 int comm_disconnect(struct comm *comm);
+
+// Get communication statistics.
+void comm_get_stats(struct comm *comm, struct comm_stats *stats);
 
 #endif // SRC_COMM_H

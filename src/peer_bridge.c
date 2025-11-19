@@ -25,6 +25,7 @@
 
 typedef struct {
     bool link_to_raw;
+    bool print_stats;
     char *device_path;
     char **subprocess_args;
     int subprocess_argc;
@@ -346,6 +347,25 @@ static int run_bridge(bridge_config_t *config)
     }
 
     // Cleanup
+    if (config->print_stats) {
+        struct comm_stats stats;
+        comm_get_stats(comm, &stats);
+        fprintf(stderr, "\n=== Communication Statistics ===\n");
+        fprintf(stderr, "TX Data Frames:      %d\n", stats.tx_data_frames);
+        fprintf(stderr, "RX Data Frames:      %d\n", stats.rx_data_frames);
+        fprintf(stderr, "TX Control Frames:   %d\n", stats.tx_control_frames);
+        fprintf(stderr, "RX Control Frames:   %d\n", stats.rx_control_frames);
+        fprintf(stderr, "Retransmits:         %d\n", stats.retransmits);
+        fprintf(stderr, "Header CRC Errors:   %d\n", stats.header_crc_errors);
+        fprintf(stderr, "Payload CRC Errors:  %d\n", stats.payload_crc_errors);
+        fprintf(stderr, "Invalid Type/Seq:    %d\n", stats.invalid_type_seq);
+        fprintf(stderr, "Invalid Length:      %d\n", stats.invalid_length);
+        fprintf(stderr, "Frame Timeouts:      %d\n", stats.frame_timeouts);
+        fprintf(stderr, "ACK Timeouts:        %d\n", stats.ack_timeouts);
+        fprintf(stderr, "Connect Attempts:    %d\n", stats.connect_attempts);
+        fprintf(stderr, "Disconnects:         %d\n", stats.disconnects);
+    }
+
     comm_free(comm);
     if (config->device_path) {
         close(device_read_fd);
@@ -370,6 +390,7 @@ static void print_usage(const char *progname)
     fprintf(stderr, "  --raw-to-link  stdin/stdout is raw (convert to link protocol for device/subprocess)\n");
     fprintf(stderr, "  --link-to-raw  stdin/stdout uses frames (convert to raw for device/subprocess, default)\n");
     fprintf(stderr, "  -d, --device DEVICE  Use TTY device instead of subprocess\n");
+    fprintf(stderr, "  --print-stats  Print communication statistics on exit\n");
     fprintf(stderr, "  -h, --help     Show this help message\n\n");
     fprintf(stderr, "If no options are provided, runs in link-to-raw mode with the specified command.\n");
 }
@@ -378,6 +399,7 @@ int main(int argc, char *argv[])
 {
     bridge_config_t config = {
         .link_to_raw = false,
+        .print_stats = false,
         .device_path = NULL,
         .subprocess_args = NULL,
         .subprocess_argc = 0
@@ -391,6 +413,9 @@ int main(int argc, char *argv[])
             i++;
         } else if (strcmp(argv[i], "--link-to-raw") == 0) {
             config.link_to_raw = false;
+            i++;
+        } else if (strcmp(argv[i], "--print-stats") == 0) {
+            config.print_stats = true;
             i++;
         } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0) {
             if (i + 1 >= argc) {

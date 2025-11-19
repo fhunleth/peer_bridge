@@ -131,6 +131,7 @@ struct comm {
     struct comm_config config;
     struct link_data link;
     struct transport_data transport;
+    struct comm_stats stats;
 };
 
 static uint64_t get_time_ms(struct comm *comm)
@@ -218,6 +219,7 @@ static void send_control_frame(struct comm *comm, enum frame_type frame_type)
     uint8_t buf[COMM_CTRL_FRAME_SIZE];
     int len = encode_frame(frame_type, 0, NULL, 0, buf);
     comm->config.write_raw_data(comm->config.cookie, buf, len);
+    comm->stats.tx_control_frames++;
     // TODO: Handle error
 }
 
@@ -226,6 +228,7 @@ static void send_data_ack(struct comm *comm, uint8_t seq_num)
     uint8_t buf[COMM_CTRL_FRAME_SIZE];
     int len = encode_frame(FRAME_TYPE_DATA_ACK, seq_num, NULL, 0, buf);
     comm->config.write_raw_data(comm->config.cookie, buf, len);
+    comm->stats.tx_control_frames++;
     // TODO: Handle error
 }
 
@@ -239,6 +242,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     switch (comm->transport.state | event) {
     case TS_CONNECTING | TE_TIMEOUT:
         send_control_frame(comm, FRAME_TYPE_CTL_CONNECT);
+        comm->stats.connect_attempts++;
         comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
         break;
     case TS_CONNECTING | TE_RECEIVED_CONNECT_ACK:
@@ -255,6 +259,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         break;
     case TS_CONNECTING | TE_DISCONNECT:
         send_control_frame(comm, FRAME_TYPE_CTL_DISCONNECT);
+        comm->stats.disconnects++;
         comm->transport.state = TS_CLOSED;
         comm->transport.next_timeout_ms = UINT64_MAX;
         break;
@@ -285,6 +290,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         break;
     case TS_CONFIRMING | TE_DISCONNECT:
         send_control_frame(comm, FRAME_TYPE_CTL_DISCONNECT);
+        comm->stats.disconnects++;
         comm->transport.state = TS_CLOSED;
         comm->transport.next_timeout_ms = UINT64_MAX;
         break;
@@ -307,6 +313,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         break;
     case TS_IDLE | TE_DISCONNECT:
         send_control_frame(comm, FRAME_TYPE_CTL_DISCONNECT);
+        comm->stats.disconnects++;
         comm->transport.state = TS_CLOSING;
         comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
         break;
@@ -334,11 +341,13 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         break;
     case TS_WAITING_FOR_ACK | TE_TIMEOUT:
         comm->transport.to_send.retries_left--;
+        comm->stats.ack_timeouts++;
         if (comm->transport.to_send.retries_left < 0) {
             comm->config.log(comm, "Error: Max retries reached, closing connection\n");
             comm->transport.state = TS_CLOSED;
             comm->transport.next_timeout_ms = UINT64_MAX;
         } else {
+            comm->stats.retransmits++;
             comm->config.write_raw_data(comm->config.cookie,
                                       comm->transport.to_send.buf,
                                       comm->transport.to_send.len);
@@ -347,6 +356,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         break;
     case TS_WAITING_FOR_ACK | TE_DISCONNECT:
         send_control_frame(comm, FRAME_TYPE_CTL_DISCONNECT);
+        comm->stats.disconnects++;
         comm->transport.state = TS_CLOSING;
         comm->transport.next_timeout_ms = now + comm->config.ack_timeout_ms;
         break;
@@ -486,25 +496,32 @@ static void dispatch_transport_event(struct comm *comm)
 {
     switch (comm->link.type) {
     case FRAME_TYPE_CTL_CONNECT:
+        comm->stats.rx_control_frames++;
         handle_transport_event(comm, TE_RECEIVED_CONNECT);
         break;
     case FRAME_TYPE_CTL_CONNECT_ACK:
+        comm->stats.rx_control_frames++;
         handle_transport_event(comm, TE_RECEIVED_CONNECT_ACK);
         break;
     case FRAME_TYPE_CTL_CONFIRM:
+        comm->stats.rx_control_frames++;
         handle_transport_event(comm, TE_RECEIVED_CONFIRM);
         break;
     case FRAME_TYPE_CTL_DISCONNECT:
+        comm->stats.rx_control_frames++;
         handle_transport_event(comm, TE_RECEIVED_DISCONNECT);
         break;
     case FRAME_TYPE_CTL_DISCONNECT_ACK:
+        comm->stats.rx_control_frames++;
         handle_transport_event(comm, TE_RECEIVED_DISCONNECT_ACK);
         break;
     case FRAME_TYPE_DATA_ACK:
+        comm->stats.rx_control_frames++;
         handle_transport_event(comm, TE_RECEIVED_DATA_ACK);
         break;
     case FRAME_TYPE_DATA_0:
     case FRAME_TYPE_DATA_1:
+        comm->stats.rx_data_frames++;
         handle_transport_event(comm, TE_RECEIVED_DATA);
         break;
     default:
@@ -546,8 +563,10 @@ static void handle_byte(struct comm *comm, const uint8_t data)
             comm->link.state = LINK_STATE_LENGTH;
         else if (data == MB_FRAME_SOF1)
             comm->link.state = LINK_STATE_SOF2;
-        else
+        else {
+            comm->stats.invalid_type_seq++;
             reset_link_state(comm);
+        }
         break;
 
     case LINK_STATE_LENGTH:
@@ -559,8 +578,10 @@ static void handle_byte(struct comm *comm, const uint8_t data)
             comm->link.state = LINK_STATE_CRC1;
         } else if (data == MB_FRAME_SOF1)
             comm->link.state = LINK_STATE_SOF2;
-        else
+        else {
+            comm->stats.invalid_length++;
             reset_link_state(comm);
+        }
         break;
 
     case LINK_STATE_CRC1:
@@ -568,8 +589,10 @@ static void handle_byte(struct comm *comm, const uint8_t data)
             comm->link.state = LINK_STATE_CRC2;
         else if (data == MB_FRAME_SOF1)
             comm->link.state = LINK_STATE_SOF2;
-        else
+        else {
+            comm->stats.header_crc_errors++;
             reset_link_state(comm);
+        }
         break;
 
     case LINK_STATE_CRC2:
@@ -582,6 +605,7 @@ static void handle_byte(struct comm *comm, const uint8_t data)
                 comm->link.state = LINK_STATE_PAYLOAD;
             }
         } else {
+            comm->stats.header_crc_errors++;
             reset_link_state(comm);
 
             // Reprocess the CRC bytes in case they are SOF bytes
@@ -603,6 +627,7 @@ static void handle_byte(struct comm *comm, const uint8_t data)
                 dispatch_transport_event(comm);
                 reset_link_state(comm);
             } else {
+                comm->stats.payload_crc_errors++;
                 comm->config.log(comm, "Error: Payload CRC mismatch. Got 0x%08x, expected 0x%08x\n",
                                  received_crc, computed_crc);
 
@@ -627,6 +652,7 @@ int comm_process(struct comm *comm, const uint8_t *input, size_t input_len)
 
     uint64_t now = get_time_ms(comm);
     if (now >= comm->link.next_timeout_ms) {
+        comm->stats.frame_timeouts++;
         reset_link_state(comm);
     }
     if (now >= comm->transport.next_timeout_ms) {
@@ -664,6 +690,7 @@ int comm_send_data(struct comm *comm, enum frame_type type, const uint8_t *data,
                  comm->transport.to_send.buf);
 
     comm->transport.state = TS_WAITING_FOR_ACK;
+    comm->stats.tx_data_frames++;
     comm->config.write_raw_data(comm->config.cookie,
                               comm->transport.to_send.buf,
                               comm->transport.to_send.len);
@@ -680,4 +707,9 @@ int comm_disconnect(struct comm *comm)
 {
     handle_transport_event(comm, TE_DISCONNECT);
     return 0;
+}
+
+void comm_get_stats(struct comm *comm, struct comm_stats *stats)
+{
+    memcpy(stats, &comm->stats, sizeof(struct comm_stats));
 }
