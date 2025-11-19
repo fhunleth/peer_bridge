@@ -83,7 +83,7 @@ Since the data is bidirectional, errors in either direction can affect the overa
 The test chain architecture is:
 
 ```
-Driver <-> peer_bridge --wrap <-> error-injector <-> peer_bridge --unwrap <-> loopback
+Driver <-> peer_bridge --raw-to-link <-> error-injector <-> peer_bridge --link-to-raw <-> loopback
 ```
 
 1. The error-injector sits in the middle of the chain

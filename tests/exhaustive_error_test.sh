@@ -74,7 +74,7 @@ run_test() {
     local test_result
 
     test_output=$(./test_peer_bridge --total-size ${TOTAL_SIZE} --chunk-size ${CHUNK_SIZE} 2>&1 | \
-                  ../src/peer_bridge --wrap -- \
+                  ../src/peer_bridge --raw-to-link -- \
                   ./test_peer_bridge --mode error-injector ${inject_arg} 2>&1) || test_result=$?
 
     # Analyze the result
