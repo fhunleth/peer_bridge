@@ -42,10 +42,24 @@ typedef struct {
     char *device_path;
     char **subprocess_args;
     int subprocess_argc;
+    int print_stats;  // Flag to print statistics on exit
 } bridge_config_t;
+
+// Statistics structure
+typedef struct {
+    uint64_t frames_sent;
+    uint64_t frames_received;
+    uint64_t bytes_sent;
+    uint64_t bytes_received;
+    uint64_t crc_errors;
+    uint64_t frame_errors;
+} bridge_stats_t;
 
 // Global flag for signal handling
 volatile sig_atomic_t running = 1;
+
+// Global statistics
+bridge_stats_t stats = {0};
 
 void signal_handler(int signo) {
     (void)signo;
@@ -116,6 +130,10 @@ int write_frame(int fd, const uint8_t *data, size_t len) {
         return -1;
     }
 
+    // Update statistics
+    stats.frames_sent++;
+    stats.bytes_sent += len;
+
     return 0;
 }
 
@@ -152,6 +170,7 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
 
         if (frame_len == 0 || frame_len > MAX_FRAME_SIZE - 2) {
             fprintf(stderr, "Error: Invalid frame length: %u\n", frame_len);
+            stats.frame_errors++;
             return -1;
         }
 
@@ -177,6 +196,7 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
         if (actual_checksum != expected_checksum) {
             fprintf(stderr, "Error: Checksum mismatch (expected 0x%02x, got 0x%02x)\n",
                     expected_checksum, actual_checksum);
+            stats.crc_errors++;
             return -1;
         }
 
@@ -191,6 +211,10 @@ ssize_t try_read_frame(int fd, frame_buffer_t *fb, uint8_t *out_buf, size_t out_
         }
         fb->frame_len = 0;
         fb->state = 0;
+
+        // Update statistics
+        stats.frames_received++;
+        stats.bytes_received += payload_len;
 
         return payload_len;
     }
@@ -223,6 +247,17 @@ int open_tty(const char *path) {
     }
 
     return fd;
+}
+
+// Print statistics
+void print_stats(void) {
+    fprintf(stderr, "\n=== Statistics ===\n");
+    fprintf(stderr, "Frames sent:     %llu\n", (unsigned long long)stats.frames_sent);
+    fprintf(stderr, "Frames received: %llu\n", (unsigned long long)stats.frames_received);
+    fprintf(stderr, "Bytes sent:      %llu\n", (unsigned long long)stats.bytes_sent);
+    fprintf(stderr, "Bytes received:  %llu\n", (unsigned long long)stats.bytes_received);
+    fprintf(stderr, "CRC errors:      %llu\n", (unsigned long long)stats.crc_errors);
+    fprintf(stderr, "Frame errors:    %llu\n", (unsigned long long)stats.frame_errors);
 }
 
 // Spawn a subprocess and return stdin/stdout fds
@@ -410,6 +445,11 @@ int run_bridge(bridge_config_t *config) {
         }
     }
 
+    // Print statistics if requested
+    if (config->print_stats) {
+        print_stats();
+    }
+
     return 0;
 }
 
@@ -420,11 +460,13 @@ void print_usage(const char *progname) {
     fprintf(stderr, "             wrap-device  - Wrap device/subprocess, stdin/stdout is raw (default)\n");
     fprintf(stderr, "             wrap-stdio   - Wrap stdin/stdout, device/subprocess is raw\n");
     fprintf(stderr, "  -d DEVICE  Use TTY device instead of subprocess\n");
+    fprintf(stderr, "  -s         Print statistics on exit\n");
     fprintf(stderr, "  -h         Show this help message\n\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  %s -d /dev/ttyUSB0\n", progname);
     fprintf(stderr, "  %s cat\n", progname);
     fprintf(stderr, "  %s -m wrap-stdio python3 script.py\n", progname);
+    fprintf(stderr, "  %s -s -d /dev/ttyUSB0  # Print stats on exit\n", progname);
 }
 
 int main(int argc, char *argv[]) {
@@ -432,12 +474,13 @@ int main(int argc, char *argv[]) {
         .mode = MODE_WRAP_DEVICE,  // Default: raw on stdio, frames on device
         .device_path = NULL,
         .subprocess_args = NULL,
-        .subprocess_argc = 0
+        .subprocess_argc = 0,
+        .print_stats = 0
     };
 
     // Parse options
     int opt;
-    while ((opt = getopt(argc, argv, "m:d:h")) != -1) {
+    while ((opt = getopt(argc, argv, "m:d:sh")) != -1) {
         switch (opt) {
             case 'm':
                 if (strcmp(optarg, "wrap-stdio") == 0) {
@@ -452,6 +495,9 @@ int main(int argc, char *argv[]) {
                 break;
             case 'd':
                 config.device_path = optarg;
+                break;
+            case 's':
+                config.print_stats = 1;
                 break;
             case 'h':
                 print_usage(argv[0]);
