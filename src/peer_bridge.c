@@ -1,5 +1,5 @@
 /*
- * peer_bridge - A utility to wrap/unwrap stdin/stdout in data frames
+ * peer_bridge - A utility to convert between link protocol and raw data on stdin/stdout
  *
  * Frame format: [2-byte length][1-byte checksum][payload]
  * - Length: Big-endian 16-bit unsigned integer (includes checksum + payload)
@@ -24,7 +24,7 @@
 #include "comm.h"
 
 typedef struct {
-    bool wrap;
+    bool link_to_raw;
     char *device_path;
     char **subprocess_args;
     int subprocess_argc;
@@ -241,7 +241,7 @@ static int run_bridge(bridge_config_t *config)
         return -1;
     }
 
-    if (config->wrap) {
+    if (config->link_to_raw) {
         // stdin/stdout are raw, device uses frames
         state.raw_side_read_fd = device_read_fd;
         state.raw_side_write_fd = device_write_fd;
@@ -367,17 +367,17 @@ static void print_usage(const char *progname)
 {
     fprintf(stderr, "Usage: %s [OPTIONS] [command...]\n\n", progname);
     fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  --wrap         stdin/stdout is raw\n");
-    fprintf(stderr, "  --unwrap       stdin/stdout uses frames (default)\n");
+    fprintf(stderr, "  --raw-to-link  stdin/stdout is raw (convert to link protocol for device/subprocess)\n");
+    fprintf(stderr, "  --link-to-raw  stdin/stdout uses frames (convert to raw for device/subprocess, default)\n");
     fprintf(stderr, "  -d, --device DEVICE  Use TTY device instead of subprocess\n");
     fprintf(stderr, "  -h, --help     Show this help message\n\n");
-    fprintf(stderr, "If no options are provided, runs in unwrap mode with the specified command.\n");
+    fprintf(stderr, "If no options are provided, runs in link-to-raw mode with the specified command.\n");
 }
 
 int main(int argc, char *argv[])
 {
     bridge_config_t config = {
-        .wrap = false,
+        .link_to_raw = false,
         .device_path = NULL,
         .subprocess_args = NULL,
         .subprocess_argc = 0
@@ -386,11 +386,11 @@ int main(int argc, char *argv[])
     // Parse options manually to avoid consuming subprocess arguments
     int i = 1;
     while (i < argc) {
-        if (strcmp(argv[i], "--wrap") == 0) {
-            config.wrap = true;
+        if (strcmp(argv[i], "--raw-to-link") == 0) {
+            config.link_to_raw = true;
             i++;
-        } else if (strcmp(argv[i], "--unwrap") == 0) {
-            config.wrap = false;
+        } else if (strcmp(argv[i], "--link-to-raw") == 0) {
+            config.link_to_raw = false;
             i++;
         } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0) {
             if (i + 1 >= argc) {
