@@ -11,7 +11,7 @@
 #include <unistd.h>
 #define DEBUG_LOG(...) \
     do { \
-            comm->config.log(comm->config.cookie, __VA_ARGS__); \
+            comm_log(comm, __VA_ARGS__); \
     } while (0)
 #else
 #define DEBUG_LOG(...) do { } while (0)
@@ -172,18 +172,15 @@ static uint32_t crc32(const uint8_t *data, size_t len)
     return ~crc;
 }
 
-static void default_log(void *cookie, const char *fmt, ...)
+// Internal logging wrapper that handles varargs formatting
+static void comm_log(struct comm *comm, const char *fmt, ...)
 {
-    (void)cookie;
-
+    if (!comm->config.log)
+        return;
 
     va_list args;
     va_start(args, fmt);
-    FILE *log_file = fopen("peer_bridge.log", "a");
-    if (log_file) {
-        vfprintf(log_file, fmt, args);
-        fclose(log_file);
-    }
+    comm->config.log(comm->config.cookie, fmt, args);
     va_end(args);
 }
 
@@ -343,7 +340,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
         comm->transport.to_send.retries_left--;
         comm->stats.ack_timeouts++;
         if (comm->transport.to_send.retries_left < 0) {
-            comm->config.log(comm, "Error: Max retries reached, closing connection\n");
+            comm_log(comm, "Error: Max retries reached, closing connection\n");
             comm->transport.state = TS_CLOSED;
             comm->transport.next_timeout_ms = UINT64_MAX;
         } else {
@@ -390,7 +387,7 @@ static void handle_transport_event(struct comm *comm, enum transport_event event
     case TS_CLOSED | TE_RECEIVED_DATA_ACK: break;
 
     default:
-        comm->config.log(comm, "Unhandled transport event: state 0x%02x, event %d\n", comm->transport.state, event);
+        comm_log(comm, "Unhandled transport event: state 0x%02x, event %d\n", comm->transport.state, event);
         break;
     }
 }
@@ -404,8 +401,7 @@ struct comm *comm_alloc(const struct comm_config *config)
     memset(comm, 0, sizeof(struct comm));
     memcpy(&comm->config, config, sizeof(struct comm_config));
 
-    if (!comm->config.log)
-        comm->config.log = default_log;
+    // No default logging - it's off by default
 
     comm->link.state = LINK_STATE_SOF1;
     comm->link.next_timeout_ms = UINT64_MAX;
@@ -628,7 +624,7 @@ static void handle_byte(struct comm *comm, const uint8_t data)
                 reset_link_state(comm);
             } else {
                 comm->stats.payload_crc_errors++;
-                comm->config.log(comm, "Error: Payload CRC mismatch. Got 0x%08x, expected 0x%08x\n",
+                comm_log(comm, "Error: Payload CRC mismatch. Got 0x%08x, expected 0x%08x\n",
                                  received_crc, computed_crc);
 
                 // Reprocess the entire payload in case it contains SOF bytes
@@ -665,15 +661,15 @@ int comm_process(struct comm *comm, const uint8_t *input, size_t input_len)
 int comm_send_data(struct comm *comm, enum frame_type type, const uint8_t *data, size_t len)
 {
     if (!comm_ready_to_send(comm)) {
-        comm->config.log(comm, "Error: Not ready to send data\n");
+        comm_log(comm, "Error: Not ready to send data\n");
         return -1;
     }
     if (type != FRAME_TYPE_DATA_0 && type != FRAME_TYPE_DATA_1) {
-        comm->config.log(comm, "Error: Invalid frame type for data: %d\n", type);
+        comm_log(comm, "Error: Invalid frame type for data: %d\n", type);
         return -1;
     }
     if (len > COMM_MAX_PAYLOAD_SIZE) {
-        comm->config.log(comm, "Error: Frame too large to queue (%zu bytes)\n", len);
+        comm_log(comm, "Error: Frame too large to queue (%zu bytes)\n", len);
         return -1;
     }
 

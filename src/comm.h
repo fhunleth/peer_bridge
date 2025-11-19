@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdarg.h>
 
 #define COMM_MAX_PAYLOAD_SIZE 254 // Can't be SOF1 (0xff)
 
@@ -65,8 +66,9 @@ struct comm_config {
     // Return the current time in milliseconds. Must be monotonic.
     uint64_t (*get_time_ms)(void *cookie);
 
-    // Custom logging function. Defaults to stderr.
-    void (*log)(void *cookie, const char *fmt, ...);
+    // Custom logging function. Defaults to NULL (disabled).
+    // The fmt string and va_list args are passed to this function for formatting.
+    void (*log)(void *cookie, const char *fmt, va_list args);
 };
 
 // Initialize the communication structure.

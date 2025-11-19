@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <time.h>
+#include <stdarg.h>
 
 #include "comm.h"
 
@@ -29,6 +30,8 @@ typedef struct {
     char *device_path;
     char **subprocess_args;
     int subprocess_argc;
+    char *log_file_path;
+    bool log_to_stderr;
 } bridge_config_t;
 
 struct bridge_state {
@@ -36,6 +39,7 @@ struct bridge_state {
     int link_side_write_fd;
     int raw_side_read_fd;
     int raw_side_write_fd;
+    const char *log_file_path;  // For file logging
 };
 
 // Global flag for signal handling
@@ -141,6 +145,24 @@ static uint64_t monotonic_ms(void *cookie)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t) ts.tv_sec * 1000 +
            (uint64_t) ts.tv_nsec / 1000000;
+}
+
+// Logging to stderr
+static void log_to_stderr_callback(void *cookie, const char *fmt, va_list args)
+{
+    (void)cookie;
+    vfprintf(stderr, fmt, args);
+}
+
+// Logging to file
+static void log_to_file_callback(void *cookie, const char *fmt, va_list args)
+{
+    struct bridge_state *state = (struct bridge_state *)cookie;
+    FILE *log_file = fopen(state->log_file_path, "a");
+    if (log_file) {
+        vfprintf(log_file, fmt, args);
+        fclose(log_file);
+    }
 }
 
 // Open and configure a TTY device
@@ -263,6 +285,9 @@ static int run_bridge(bridge_config_t *config)
     flags = fcntl(device_read_fd, F_GETFL, 0);
     fcntl(device_read_fd, F_SETFL, flags | O_NONBLOCK);
 
+    // Set log file path in state if needed
+    state.log_file_path = config->log_file_path;
+
     // Initialize frame buffers
     struct comm_config comm_config = {
         .frame_timeout_ms = 1000,
@@ -277,6 +302,14 @@ static int run_bridge(bridge_config_t *config)
         .get_time_ms = monotonic_ms,
         .log = NULL
     };
+
+    // Set up logging based on config
+    if (config->log_to_stderr) {
+        comm_config.log = log_to_stderr_callback;
+    } else if (config->log_file_path) {
+        comm_config.log = log_to_file_callback;
+    }
+
     struct comm *comm = comm_alloc(&comm_config);
     comm_connect(comm);
 
@@ -391,6 +424,8 @@ static void print_usage(const char *progname)
     fprintf(stderr, "  --link-to-raw  stdin/stdout uses frames (convert to raw for device/subprocess, default)\n");
     fprintf(stderr, "  -d, --device DEVICE  Use TTY device instead of subprocess\n");
     fprintf(stderr, "  --print-stats  Print communication statistics on exit\n");
+    fprintf(stderr, "  --log-stderr   Enable logging to stderr\n");
+    fprintf(stderr, "  --log-file FILE  Enable logging to file\n");
     fprintf(stderr, "  -h, --help     Show this help message\n\n");
     fprintf(stderr, "If no options are provided, runs in link-to-raw mode with the specified command.\n");
 }
@@ -402,7 +437,9 @@ int main(int argc, char *argv[])
         .print_stats = false,
         .device_path = NULL,
         .subprocess_args = NULL,
-        .subprocess_argc = 0
+        .subprocess_argc = 0,
+        .log_file_path = NULL,
+        .log_to_stderr = false
     };
 
     // Parse options manually to avoid consuming subprocess arguments
@@ -417,6 +454,17 @@ int main(int argc, char *argv[])
         } else if (strcmp(argv[i], "--print-stats") == 0) {
             config.print_stats = true;
             i++;
+        } else if (strcmp(argv[i], "--log-stderr") == 0) {
+            config.log_to_stderr = true;
+            i++;
+        } else if (strcmp(argv[i], "--log-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: %s requires an argument\n", argv[i]);
+                print_usage(argv[0]);
+                return 1;
+            }
+            config.log_file_path = argv[i + 1];
+            i += 2;
         } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: %s requires an argument\n", argv[i]);
