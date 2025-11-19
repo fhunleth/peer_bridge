@@ -260,6 +260,11 @@ void print_stats(void) {
     fprintf(stderr, "Frame errors:    %llu\n", (unsigned long long)stats.frame_errors);
 }
 
+// Get a copy of the current statistics
+bridge_stats_t get_stats(void) {
+    return stats;
+}
+
 // Spawn a subprocess and return stdin/stdout fds
 int spawn_subprocess(char **args, int *stdin_fd, int *stdout_fd) {
     int stdin_pipe[2], stdout_pipe[2];
