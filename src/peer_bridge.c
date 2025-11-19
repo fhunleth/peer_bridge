@@ -34,8 +34,8 @@ typedef struct {
 } frame_buffer_t;
 
 typedef enum {
-    MODE_WRAP_STDIO,    // stdin/stdout use frames, device is raw
-    MODE_WRAP_DEVICE    // stdin/stdout are raw, device uses frames
+    MODE_LINK_TO_RAW,   // stdin/stdout use frames, device is raw
+    MODE_RAW_TO_LINK    // stdin/stdout are raw, device uses frames
 } bridge_mode_t;
 
 typedef struct {
@@ -328,7 +328,7 @@ int run_bridge(bridge_config_t *config) {
 
         // Handle stdin -> device
         if (fds[0].revents & POLLIN) {
-            if (config->mode == MODE_WRAP_STDIO) {
+            if (config->mode == MODE_LINK_TO_RAW) {
                 // Read frame from stdin, write raw to device
                 ssize_t n = try_read_frame(STDIN_FILENO, &stdin_fb, buf, sizeof(buf));
                 if (n < 0) {
@@ -361,7 +361,7 @@ int run_bridge(bridge_config_t *config) {
 
         // Handle device -> stdout
         if (fds[1].revents & POLLIN) {
-            if (config->mode == MODE_WRAP_STDIO) {
+            if (config->mode == MODE_LINK_TO_RAW) {
                 // Read raw from device, write frame to stdout
                 ssize_t n = read(device_read_fd, buf, sizeof(buf));
                 if (n < 0) {
@@ -420,8 +420,8 @@ void print_usage(const char *progname) {
     fprintf(stderr, "Usage: %s [OPTIONS] <device|command...>\n\n", progname);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -m MODE    Bridge mode:\n");
-    fprintf(stderr, "             wrap-device  - Wrap device/subprocess, stdin/stdout is raw (default)\n");
-    fprintf(stderr, "             wrap-stdio   - Wrap stdin/stdout, device/subprocess is raw\n");
+    fprintf(stderr, "             raw-to-link  - stdin/stdout is raw, device/subprocess uses frames (default)\n");
+    fprintf(stderr, "             link-to-raw  - stdin/stdout uses frames, device/subprocess is raw\n");
     fprintf(stderr, "  -d DEVICE  Use TTY device instead of subprocess\n");
     fprintf(stderr, "  -l DEST    Logging destination:\n");
     fprintf(stderr, "             off          - No logging (default)\n");
@@ -432,14 +432,14 @@ void print_usage(const char *progname) {
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  %s -d /dev/ttyUSB0\n", progname);
     fprintf(stderr, "  %s cat\n", progname);
-    fprintf(stderr, "  %s -m wrap-stdio python3 script.py\n", progname);
+    fprintf(stderr, "  %s -m link-to-raw python3 script.py\n", progname);
     fprintf(stderr, "  %s -l stderr cat\n", progname);
     fprintf(stderr, "  %s -l file -L /tmp/bridge.log cat\n", progname);
 }
 
 int main(int argc, char *argv[]) {
     bridge_config_t config = {
-        .mode = MODE_WRAP_DEVICE,  // Default: raw on stdio, frames on device
+        .mode = MODE_RAW_TO_LINK,  // Default: raw on stdio, frames on device
         .device_path = NULL,
         .subprocess_args = NULL,
         .subprocess_argc = 0,
@@ -452,10 +452,10 @@ int main(int argc, char *argv[]) {
     while ((opt = getopt(argc, argv, "m:d:l:L:h")) != -1) {
         switch (opt) {
             case 'm':
-                if (strcmp(optarg, "wrap-stdio") == 0) {
-                    config.mode = MODE_WRAP_STDIO;
-                } else if (strcmp(optarg, "wrap-device") == 0) {
-                    config.mode = MODE_WRAP_DEVICE;
+                if (strcmp(optarg, "link-to-raw") == 0) {
+                    config.mode = MODE_LINK_TO_RAW;
+                } else if (strcmp(optarg, "raw-to-link") == 0) {
+                    config.mode = MODE_RAW_TO_LINK;
                 } else {
                     fprintf(stderr, "Error: Invalid mode '%s'\n", optarg);
                     print_usage(argv[0]);
