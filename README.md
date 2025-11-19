@@ -28,7 +28,12 @@ peer_bridge [OPTIONS] <device|command...>
 - `--raw-to-link` - stdin/stdout use raw data, device/subprocess uses frames
 - `--link-to-raw` - stdin/stdout use frames, device/subprocess uses raw data (default)
 - `-d DEVICE`, `--device DEVICE` - Use TTY device instead of subprocess
+- `--print-stats` - Print communication statistics on exit
+- `--log-stderr` - Enable logging to stderr
+- `--log-file FILE` - Enable logging to file
 - `-h`, `--help` - Show help message
+
+**Note:** Logging is disabled by default. Use `--log-stderr` or `--log-file` to enable logging for debugging purposes.
 
 ### Examples
 
