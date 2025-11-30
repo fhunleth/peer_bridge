@@ -253,6 +253,16 @@ static int run_bridge(bridge_config_t *config)
             return -1;
         }
     } else if (config->subprocess_args) {
+        if (!config->link_to_raw) {
+            // Add `-user peer` to arguments
+            char **new_args = malloc((config->subprocess_argc + 2) * sizeof(char *));
+            memcpy(&new_args[0], config->subprocess_args, config->subprocess_argc * sizeof(char *));
+            new_args[config->subprocess_argc] = "-user";
+            new_args[config->subprocess_argc + 1] = "peer";
+            new_args[config->subprocess_argc + 2] = NULL;
+            config->subprocess_args = new_args;
+            config->subprocess_argc += 2;
+        }
         pid = spawn_subprocess(config->subprocess_args, &device_write_fd, &device_read_fd);
         if (pid < 0) {
             return -1;
